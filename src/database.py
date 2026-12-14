@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, date
 
 import pandas as pd
-from sqlalchemy import create_engine, String, Float, Boolean, Text, Integer, DateTime, UniqueConstraint, text
+from sqlalchemy import create_engine, String, Float, Boolean, Text, Integer, DateTime, UniqueConstraint, Index, or_, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
 
 # 确保项目根目录在 sys.path 中
@@ -52,6 +52,9 @@ class StockList(Base):
     industry: Mapped[str | None] = mapped_column(
         String(50), comment="所属行业"
     )
+    sector: Mapped[str | None] = mapped_column(
+        String(50), comment="所属大类行业（由 sync_ind_list 按 industry 回填）"
+    )
     market: Mapped[str | None] = mapped_column(
         String(20), comment="市场类型：主板/创业板/科创板/北交所"
     )
@@ -91,6 +94,60 @@ class StockList(Base):
 
     def __repr__(self):
         return f"<StockList(ts_code={self.ts_code}, name={self.name})>"
+
+
+class IndList(Base):
+    """
+    行业清单表（由 stock_list.industry 去重生成）
+
+    第一版以 Tushare stock_basic 的行业字符串为主键，与 StockList.industry 保持一致；
+    ind_code 为后续接入标准行业分类预留。
+    基本信息由 stock_list 聚合得到：成分股数、在市数、上市日期范围、是否金融行业。
+    """
+
+    __tablename__ = "ind_list"
+
+    # ---- 主键 ----
+    industry: Mapped[str] = mapped_column(
+        String(50), primary_key=True, comment="行业名，与 stock_list.industry 一致"
+    )
+
+    # ---- 预留字段 ----
+    ind_code: Mapped[str | None] = mapped_column(
+        String(16), comment="预留：标准行业代码"
+    )
+    sector: Mapped[str | None] = mapped_column(
+        String(50), comment="大类行业分组（如：地产与基建链）"
+    )
+    cycle_driver: Mapped[str | None] = mapped_column(
+        String(50), comment="利润周期驱动（如：地产基建驱动）"
+    )
+
+    # ---- 基本信息（来自 stock_list 聚合）----
+    n_stocks: Mapped[int | None] = mapped_column(Integer, comment="成分股数")
+    n_active: Mapped[int | None] = mapped_column(
+        Integer, comment="上市状态=L 的成分股数"
+    )
+    list_date_min: Mapped[str | None] = mapped_column(
+        String(8), comment="行业内最早上市日期"
+    )
+    list_date_max: Mapped[str | None] = mapped_column(
+        String(8), comment="行业内最晚上市日期"
+    )
+    is_finance: Mapped[bool | None] = mapped_column(
+        Boolean, comment="是否金融行业"
+    )
+
+    # ---- 时间戳 ----
+    created_time: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="创建时间"
+    )
+    updated_time: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="更新时间"
+    )
+
+    def __repr__(self):
+        return f"<IndList(industry={self.industry}, n_stocks={self.n_stocks})>"
 
 
 class StockManagers(Base):
@@ -891,6 +948,397 @@ class StockFinaIndicator(Base):
         )
 
 
+class StockForecast(Base):
+    """
+    业绩预告表（对应 Tushare forecast 接口）
+    https://tushare.pro/document/2?doc_id=45
+
+    联合主键：ts_code + end_date + ann_date
+    同一股票同一报告期会有首次预告与多次修正公告，按公告日保留全部版本。
+    PIT 消费口径（本次不实现读取函数）：取 ann_date <= as_of_date 的最新一条公告。
+    """
+
+    __tablename__ = "stock_forecast"
+
+    # ---- 联合主键 ----
+    ts_code: Mapped[str] = mapped_column(
+        String(20), primary_key=True, comment="TS股票代码"
+    )
+    end_date: Mapped[str] = mapped_column(
+        String(20), primary_key=True, comment="报告期"
+    )
+    ann_date: Mapped[str] = mapped_column(
+        String(20), primary_key=True, comment="公告日期"
+    )
+
+    # ---- 预告内容 ----
+    type: Mapped[str | None] = mapped_column(
+        String(20), comment="业绩预告类型(预增/预减/扭亏/首亏/续亏/续盈/略增/略减)"
+    )
+    p_change_min: Mapped[float | None] = mapped_column(
+        Float, comment="预告净利润变动幅度下限(%)"
+    )
+    p_change_max: Mapped[float | None] = mapped_column(
+        Float, comment="预告净利润变动幅度上限(%)"
+    )
+    net_profit_min: Mapped[float | None] = mapped_column(
+        Float, comment="预告净利润下限(万元)"
+    )
+    net_profit_max: Mapped[float | None] = mapped_column(
+        Float, comment="预告净利润上限(万元)"
+    )
+    last_parent_net: Mapped[float | None] = mapped_column(
+        Float, comment="上年同期归属母公司净利润"
+    )
+    first_ann_date: Mapped[str | None] = mapped_column(
+        String(20), comment="首次公告日"
+    )
+    summary: Mapped[str | None] = mapped_column(
+        Text, comment="业绩预告摘要"
+    )
+    change_reason: Mapped[str | None] = mapped_column(
+        Text, comment="业绩变动原因"
+    )
+    update_flag: Mapped[str | None] = mapped_column(
+        String(10), comment="更新标志(需实跑核实接口是否返回)"
+    )
+    notice_times: Mapped[int | None] = mapped_column(
+        Integer, comment="公布次数(官方默认不显示，需实跑核实)"
+    )
+
+    # ---- 时间戳 ----
+    created_time: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="创建时间"
+    )
+    updated_time: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="更新时间"
+    )
+
+    def __repr__(self):
+        return (
+            f"<StockForecast(ts_code={self.ts_code}, "
+            f"end_date={self.end_date}, ann_date={self.ann_date})>"
+        )
+
+
+class StockDividend(Base):
+    """
+    分红送股表（对应 Tushare dividend 接口）
+    https://tushare.pro/wctapi/documents/103.md
+
+    联合主键：ts_code + end_date + ann_date + div_proc
+    同一股票同一分红年度会随「预案 → 决案 → 实施」产生多条记录，按实施进度
+    保留全部版本；预案阶段 record_date / ex_date 等日期列可为空。
+    PIT 消费口径（本次不实现读取函数）：取 ann_date <= as_of_date 的最新进度。
+
+    主键四列在 SQLite 下均为 NOT NULL，主键列为空的记录由抓取层过滤，不落库。
+    """
+
+    __tablename__ = "stock_dividend"
+
+    # ---- 联合主键 ----
+    ts_code: Mapped[str] = mapped_column(
+        String(20), primary_key=True, comment="TS股票代码"
+    )
+    end_date: Mapped[str] = mapped_column(
+        String(20), primary_key=True, comment="分红年度"
+    )
+    ann_date: Mapped[str] = mapped_column(
+        String(20), primary_key=True, comment="公告日(预案/决案)"
+    )
+    div_proc: Mapped[str] = mapped_column(
+        String(20), primary_key=True, comment="实施进度(预案/决案/实施等)"
+    )
+
+    # ---- 送转与派息 ----
+    stk_div: Mapped[float | None] = mapped_column(
+        Float, comment="每股送转"
+    )
+    stk_bo_rate: Mapped[float | None] = mapped_column(
+        Float, comment="每股送股比例(股)"
+    )
+    stk_co_rate: Mapped[float | None] = mapped_column(
+        Float, comment="每股转增比例(股)"
+    )
+    cash_div: Mapped[float | None] = mapped_column(
+        Float, comment="每股分红(税后)(元)"
+    )
+    cash_div_tax: Mapped[float | None] = mapped_column(
+        Float, comment="每股分红(税前)(元)"
+    )
+
+    # ---- 关键日期（预案阶段可为空）----
+    record_date: Mapped[str | None] = mapped_column(
+        String(20), comment="股权登记日"
+    )
+    ex_date: Mapped[str | None] = mapped_column(
+        String(20), comment="除权除息日"
+    )
+    pay_date: Mapped[str | None] = mapped_column(
+        String(20), comment="派息日"
+    )
+    div_listdate: Mapped[str | None] = mapped_column(
+        String(20), comment="红股上市日"
+    )
+    imp_ann_date: Mapped[str | None] = mapped_column(
+        String(20), comment="实施公告日"
+    )
+
+    # ---- 基准信息（官方默认不显示，需实跑核实接口是否返回）----
+    base_date: Mapped[str | None] = mapped_column(
+        String(20), comment="基准日"
+    )
+    base_share: Mapped[float | None] = mapped_column(
+        Float, comment="基准股本(万)"
+    )
+
+    # ---- 时间戳 ----
+    created_time: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="创建时间"
+    )
+    updated_time: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="更新时间"
+    )
+
+    def __repr__(self):
+        return (
+            f"<StockDividend(ts_code={self.ts_code}, "
+            f"end_date={self.end_date}, ann_date={self.ann_date}, "
+            f"div_proc={self.div_proc})>"
+        )
+
+
+class StockRepurchase(Base):
+    """
+    股票回购表（对应 Tushare repurchase 接口）
+    https://tushare.pro/document/2?doc_id=124
+
+    本表是项目中首个采用自增 id 代理主键的表：官方数据示例显示，同一
+    ts_code + ann_date + end_date + proc 会出现多笔不同 vol / amount 的
+    回购明细，且 end_date 可能为 None、vol 可能为 NaN，不存在可靠的业务
+    唯一键。因此用 id 作主键，由 upsert 阶段按 9 个业务字段整体签名去重。
+
+    字段语义：end_date 为回购「截止日期」，exp_date 为「过期日期」，二者不同；
+    proc 为进度（如 完成 / 股东大会通过 / 实施），不是报告期。
+    """
+
+    __tablename__ = "stock_repurchase"
+
+    # ---- 自增代理主键 ----
+    id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True, comment="自增主键"
+    )
+
+    # ---- 业务字段（全部可空，不参与主键）----
+    ts_code: Mapped[str | None] = mapped_column(
+        String(20), comment="TS股票代码"
+    )
+    ann_date: Mapped[str | None] = mapped_column(
+        String(20), comment="公告日期"
+    )
+    end_date: Mapped[str | None] = mapped_column(
+        String(20), comment="截止日期(回购执行截止日, 非报告期)"
+    )
+    proc: Mapped[str | None] = mapped_column(
+        String(20), comment="进度(完成/股东大会通过/实施等)"
+    )
+    exp_date: Mapped[str | None] = mapped_column(
+        String(20), comment="过期日期(与 end_date 语义不同)"
+    )
+    vol: Mapped[float | None] = mapped_column(
+        Float, comment="回购数量"
+    )
+    amount: Mapped[float | None] = mapped_column(
+        Float, comment="回购金额"
+    )
+    high_limit: Mapped[float | None] = mapped_column(
+        Float, comment="回购最高价"
+    )
+    low_limit: Mapped[float | None] = mapped_column(
+        Float, comment="回购最低价"
+    )
+
+    # ---- 时间戳 ----
+    created_time: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="创建时间"
+    )
+    updated_time: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="更新时间"
+    )
+
+    def __repr__(self):
+        return (
+            f"<StockRepurchase(id={self.id}, ts_code={self.ts_code}, "
+            f"ann_date={self.ann_date}, proc={self.proc})>"
+        )
+
+
+class StockHolderTrade(Base):
+    """
+    股东增减持表（对应 Tushare stk_holdertrade 接口）
+    https://tushare.pro/document/2?doc_id=175
+
+    与 StockRepurchase 同构，采用自增 id 代理主键：同一股票同一公告日可能出现
+    多个股东、不同增减方向、不同起止区间的多条明细，且 holder_name / avg_price
+    等字段可能为空，不存在可靠的业务唯一键；SQLite 联合主键列又不允许 NULL。
+    因此由 upsert 阶段按全部业务字段整体签名去重，保留全部公告明细。
+
+    字段语义（官方 doc_id=175）：
+      - ann_date 为「公告日期」，是增量抓取的窗口依据（非报告期）；
+      - begin_date / close_date 为本次增减持的起始/截止日期，与公告日期不同；
+      - in_de 为增减持标志（IN 增持 / DE 减持）；
+      - holder_type 为股东类型（G高管 / P个人 / C公司）；
+      - change_vol 为变动数量，change_ratio / after_ratio 分别为变动数量
+        占流通比例(%)、变动后占流通比例(%)，after_share 为变动后持股；
+      - total_share 为该股东持股总数，cur_stage 为进程（如 预案）。
+
+    注：官方共 14 个输出字段，其中 begin_date / close_date / cur_stage
+    默认不显示，fetch 阶段在 fields 中显式请求（需实跑核实）；接口未返回的列
+    在写入阶段自动容忍并保持 NULL。
+    """
+
+    __tablename__ = "stock_holdertrade"
+
+    # ---- 自增代理主键 ----
+    id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True, comment="自增主键"
+    )
+
+    # ---- 业务字段（全部可空，不参与主键）----
+    ts_code: Mapped[str | None] = mapped_column(
+        String(20), comment="TS股票代码"
+    )
+    ann_date: Mapped[str | None] = mapped_column(
+        String(20), comment="公告日期(增量抓取窗口依据, 非报告期)"
+    )
+    holder_name: Mapped[str | None] = mapped_column(
+        String(200), comment="股东名称(机构全称可能较长)"
+    )
+    holder_type: Mapped[str | None] = mapped_column(
+        String(20), comment="股东类型(G高管/P个人/C公司)"
+    )
+    in_de: Mapped[str | None] = mapped_column(
+        String(10), comment="增减持标志(IN增持/DE减持)"
+    )
+    change_vol: Mapped[float | None] = mapped_column(
+        Float, comment="变动数量"
+    )
+    change_ratio: Mapped[float | None] = mapped_column(
+        Float, comment="变动数量占流通比例(%)"
+    )
+    after_share: Mapped[float | None] = mapped_column(
+        Float, comment="变动后持股"
+    )
+    after_ratio: Mapped[float | None] = mapped_column(
+        Float, comment="变动后占流通比例(%)"
+    )
+    avg_price: Mapped[float | None] = mapped_column(
+        Float, comment="平均价格"
+    )
+    total_share: Mapped[float | None] = mapped_column(
+        Float, comment="持股总数"
+    )
+    begin_date: Mapped[str | None] = mapped_column(
+        String(20), comment="增减持起始日期(官方默认不显示)"
+    )
+    close_date: Mapped[str | None] = mapped_column(
+        String(20), comment="增减持截止日期(官方默认不显示)"
+    )
+    cur_stage: Mapped[str | None] = mapped_column(
+        String(20), comment="进程(如 预案, 官方默认不显示)"
+    )
+
+    # ---- 时间戳 ----
+    created_time: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="创建时间"
+    )
+    updated_time: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="更新时间"
+    )
+
+    def __repr__(self):
+        return (
+            f"<StockHolderTrade(id={self.id}, ts_code={self.ts_code}, "
+            f"ann_date={self.ann_date}, holder_name={self.holder_name}, "
+            f"in_de={self.in_de})>"
+        )
+
+
+class StockTop10Holder(Base):
+    """
+    十大股东 / 十大流通股东（Tushare top10_holders / top10_floatholders）。
+
+    两个接口输出字段完全一致，合并存储在本表，用 source 区分：
+      - source='holder'      : 前十大股东（含限售股）
+      - source='floatholder' : 前十大流通股东
+
+    数据随季度报表期变化，每年 4 期；公告日期 ann_date 普遍滞后报告期
+    end_date 约 110 天，后续做因子时必须用 ann_date <= 截面日 做 PIT，
+    否则会引入严重前视偏差。
+
+    hold_change 语义：0 表示持股不变，**空值表示新进股东**。
+    因此该列允许 NULL，抓取与归一化阶段严禁把 NaN fillna(0)。
+
+    存储沿用 StockHolderTrade 的「自增 id 代理主键 + 全业务字段签名增量插入」：
+    holder_name 等字段可能为空，SQLite 联合主键不适合承载 NULL，
+    故无 update 路径，只插入库内不存在的新签名。
+    """
+
+    __tablename__ = "stock_top10_holder"
+    __table_args__ = (
+        Index("ix_top10_source_end_date", "source", "end_date"),
+        Index("ix_top10_ts_end_date", "ts_code", "end_date"),
+        Index("ix_top10_ann_date", "ann_date"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True
+    )
+    source: Mapped[str | None] = mapped_column(
+        String(16), comment="数据来源：holder / floatholder"
+    )
+    ts_code: Mapped[str | None] = mapped_column(
+        String(16), comment="股票代码"
+    )
+    ann_date: Mapped[str | None] = mapped_column(
+        String(8), comment="公告日期 YYYYMMDD"
+    )
+    end_date: Mapped[str | None] = mapped_column(
+        String(8), comment="报告期 YYYYMMDD"
+    )
+    holder_name: Mapped[str | None] = mapped_column(
+        Text, comment="股东名称"
+    )
+    holder_type: Mapped[str | None] = mapped_column(
+        String(64), comment="股东类型"
+    )
+    hold_amount: Mapped[float | None] = mapped_column(
+        Float, comment="持股数量（股）"
+    )
+    hold_ratio: Mapped[float | None] = mapped_column(
+        Float, comment="占总股本比例(%)"
+    )
+    hold_float_ratio: Mapped[float | None] = mapped_column(
+        Float, comment="占流通股本比例(%)"
+    )
+    hold_change: Mapped[float | None] = mapped_column(
+        Float, comment="持股变动；0=不变，NULL=新进股东"
+    )
+    created_time: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="创建时间"
+    )
+    updated_time: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="更新时间"
+    )
+
+    def __repr__(self):
+        return (
+            f"<StockTop10Holder(id={self.id}, source={self.source}, "
+            f"ts_code={self.ts_code}, end_date={self.end_date}, "
+            f"holder_name={self.holder_name})>"
+        )
+
+
 class StockWeekly(Base):
     """
     周K线行情表（对应 Tushare pro_bar(freq='W', adj='hfq') 接口）
@@ -1075,14 +1523,19 @@ class StockDailyBasic(Base):
 
 class StockFactor(Base):
     """
-    因子库表（复合因子）
+    因子库表（单因子）
 
-    联合主键：ts_code + trade_date（一只股票每个交易日对应一条复合因子记录）
+    联合主键：ts_code + trade_date（一只股票每个交易日对应一条单因子记录）
     各因子列存储归一化后的分数（int 类型），由上层 factor.py 计算后写入。
     说明：
-      - size / valuation / volility / reverse 为规模、估值、波动率、反转因子；
-      - profit / growth / cash / supply / moat 为盈利、成长、现金、供需、护城河因子。
-      - 动量已测试长期收益为负，弃用动量仅用「反转因子（reverse）」。
+      - 规模：size；估值：val_dv / val_ebs；
+      - 波动率：vol；反转：rvs；
+      - 盈利：pft_roe / pft_margin；成长：gth_tr / gth_op；
+      - 现金：cash；管理：manage；
+      - 供需：supply；竞争：compete（原护城河因子 moat 更名）。
+      - manage / supply / compete 目前仅占位，尚未实现计算与落库。
+      - 各列的字段注释仅标注业务归属，具体计算口径待下一阶段确认。
+      - 动量已测试长期收益为负，弃用动量仅用「反转因子」。
     """
 
     __tablename__ = "stock_factor"
@@ -1101,34 +1554,64 @@ class StockFactor(Base):
         String(20), primary_key=True, comment="交易日期（YYYYMMDD）"
     )
 
-    # ---- 复合因子分数（int）----
+    # ---- 单因子分数（int）----
+    # 规模
     size: Mapped[int | None] = mapped_column(
         Integer, comment="规模因子"
     )
-    valuation: Mapped[int | None] = mapped_column(
-        Integer, comment="估值因子"
+
+    # 估值
+    val_dv: Mapped[int | None] = mapped_column(
+        Integer, comment="估值-股息率单因子"
     )
-    volility: Mapped[int | None] = mapped_column(
-        Integer, comment="波动率因子"
-    )
-    reverse: Mapped[int | None] = mapped_column(
-        Integer, comment="反转因子"
+    val_ebs: Mapped[int | None] = mapped_column(
+        Integer, comment="估值-相对估值单因子"
     )
 
-    profit: Mapped[int | None] = mapped_column(
-        Integer, comment="盈利因子"
+    # 波动率
+    vol: Mapped[int | None] = mapped_column(
+        Integer, comment="波动率因子"
     )
-    growth: Mapped[int | None] = mapped_column(
-        Integer, comment="成长因子"
+
+    # 反转
+    rvs: Mapped[int | None] = mapped_column(
+        Integer, comment="反转因子（MACD/CCI/4周累计收益/量能确认）"
     )
+
+    # 盈利
+    pft_roe: Mapped[int | None] = mapped_column(
+        Integer, comment="盈利-ROE质量单因子"
+    )
+    pft_margin: Mapped[int | None] = mapped_column(
+        Integer, comment="盈利-利润率单因子"
+    )
+
+    # 成长
+    gth_tr: Mapped[int | None] = mapped_column(
+        Integer, comment="成长-总收入单因子"
+    )
+    gth_op: Mapped[int | None] = mapped_column(
+        Integer, comment="成长-营业利润单因子"
+    )
+
+    # 现金
     cash: Mapped[int | None] = mapped_column(
         Integer, comment="现金因子"
     )
+
+    # 管理（占位，尚未实现计算）
+    manage: Mapped[int | None] = mapped_column(
+        Integer, comment="管理因子"
+    )
+
+    # 供需（占位，尚未实现计算）
     supply: Mapped[int | None] = mapped_column(
         Integer, comment="供需因子"
     )
-    moat: Mapped[int | None] = mapped_column(
-        Integer, comment="护城河因子"
+
+    # 竞争（原护城河因子，占位，尚未实现计算）
+    compete: Mapped[int | None] = mapped_column(
+        Integer, comment="竞争因子"
     )
 
     # ---- 时间戳 ----
@@ -1163,10 +1646,45 @@ def get_engine():
 
 
 # ========== 数据库初始化 ==========
+def _ensure_factor_columns(engine) -> None:
+    """幂等补齐新增列（SQLite 的 create_all 不会修改既有表结构）。
+
+    - stock_factor：_FACTOR_FIELDS 中声明的因子列，类型 INTEGER
+    - stock_list / ind_list：本次新增的派生字段，类型 TEXT
+    已存在的列一律不动，可重复执行。
+    """
+    extra_columns = {
+        "stock_list": (("sector", "TEXT"),),
+        "ind_list": (("sector", "TEXT"), ("cycle_driver", "TEXT")),
+    }
+    with engine.begin() as conn:
+        rows = conn.execute(text("PRAGMA table_info(stock_factor)")).fetchall()
+        if rows:  # 表尚未创建时 create_all 已处理，这里只补既有表
+            existing = {r[1] for r in rows}
+            for fld in _FACTOR_FIELDS:
+                if fld not in existing:
+                    conn.execute(
+                        text(f"ALTER TABLE stock_factor ADD COLUMN {fld} INTEGER")
+                    )
+                    print(f"[init_db] 补齐 stock_factor.{fld} 列")
+        for table, cols in extra_columns.items():
+            rows = conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
+            if not rows:
+                continue
+            existing = {r[1] for r in rows}
+            for fld, typ in cols:
+                if fld not in existing:
+                    conn.execute(
+                        text(f"ALTER TABLE {table} ADD COLUMN {fld} {typ}")
+                    )
+                    print(f"[init_db] 补齐 {table}.{fld} 列")
+
+
 def init_db():
-    """创建所有表（首次运行时调用）"""
+    """创建所有表（首次运行时调用），并幂等补齐新增因子列。"""
     engine = get_engine()
     Base.metadata.create_all(engine)
+    _ensure_factor_columns(engine)
 
 
 # ========== 会话管理 ==========
@@ -1306,6 +1824,81 @@ def upsert_stock_list(df) -> tuple:
 
         print(f"数据库写入完成：新增 {len(new_stocks)} 条，更新 {updated_count} 条")
         return (len(new_stocks), updated_count)
+
+
+_IND_LIST_FIELDS = (
+    "ind_code",
+    "sector",
+    "cycle_driver",
+    "n_stocks",
+    "n_active",
+    "list_date_min",
+    "list_date_max",
+    "is_finance",
+)
+
+
+def upsert_ind_list(df) -> tuple:
+    """
+    批量 upsert 行业清单数据（主键 = industry）
+
+    参数:
+        df: 包含行业数据的 DataFrame，必须包含 'industry' 列
+            （其余字段缺失时保持 NULL，不强制要求齐全）
+    返回:
+        tuple: (新增数量, 更新数量)
+    """
+    if "industry" not in df.columns:
+        print("错误: DataFrame 必须包含 'industry' 列")
+        return (0, 0)
+
+    df = df.dropna(subset=["industry"]).copy()
+    df["industry"] = df["industry"].astype(str).str.strip()
+    df = df[df["industry"] != ""]
+    before_dedup = len(df)
+    df = df.drop_duplicates(subset=["industry"], keep="last")
+    if len(df) < before_dedup:
+        print(f"DataFrame 内部去重：移除 {before_dedup - len(df)} 条重复记录")
+    if df.empty:
+        return (0, 0)
+
+    with get_session() as session:
+        existing = {s for s, in session.query(IndList.industry).all()}
+        new_rows, updated_count = [], 0
+        now = datetime.now()
+
+        for _, row in df.iterrows():
+            industry = row["industry"]
+            kwargs = {}
+            for fld in _IND_LIST_FIELDS:
+                if fld in row and _has_value(row[fld]):
+                    val = row[fld]
+                    if fld == "is_finance":
+                        val = bool(val)
+                    kwargs[fld] = val
+
+            if industry in existing:
+                ind = session.query(IndList).filter(
+                    IndList.industry == industry
+                ).first()
+                if ind:
+                    for fld, val in kwargs.items():
+                        setattr(ind, fld, val)
+                    ind.updated_time = now
+                    updated_count += 1
+            else:
+                new_rows.append(IndList(
+                    industry=industry,
+                    created_time=now,
+                    updated_time=now,
+                    **kwargs,
+                ))
+
+        if new_rows:
+            session.add_all(new_rows)
+
+        print(f"行业清单写入完成：新增 {len(new_rows)} 条，更新 {updated_count} 条")
+        return (len(new_rows), updated_count)
 
 
 def _has_value(v):
@@ -1842,6 +2435,545 @@ def upsert_stock_cashflow(df) -> tuple:
         return (len(new_list), updated_count)
 
 
+# ===================== 业绩预告（forecast）字段映射与批量 upsert =====================
+# 官方 doc_id=45 输出 12 字段；update_flag / notice_times 来自第三方文档、
+# 官方页面未列出，fetch 阶段在 fields 中显式请求，接口不返回时保持 NULL。
+_FORECAST_FIELDS = [
+    ("ts_code", str),
+    ("end_date", str),
+    ("ann_date", str),
+    ("type", str),
+    ("p_change_min", float),
+    ("p_change_max", float),
+    ("net_profit_min", float),
+    ("net_profit_max", float),
+    ("last_parent_net", float),
+    ("first_ann_date", str),
+    ("summary", str),
+    ("change_reason", str),
+    ("update_flag", str),
+    ("notice_times", int),
+]
+
+
+def upsert_stock_forecast(df) -> tuple:
+    """
+    批量 upsert 业绩预告数据（联合主键 = ts_code + end_date + ann_date）
+
+    三键保留首次预告与历次修正公告；同一主键若在 DataFrame 内重复，
+    仅保留最后一条（keep="last"）。
+
+    参数:
+        df: 包含业绩预告数据的 DataFrame，必须包含 'ts_code', 'end_date', 'ann_date' 列
+            （其余字段缺失时该列保持 NULL，不强制要求齐全）
+    返回:
+        tuple: (新增数量, 更新数量)
+    """
+    required_cols = {"ts_code", "end_date", "ann_date"}
+    if not required_cols.issubset(set(df.columns)):
+        print(f"错误: DataFrame 必须包含 {required_cols} 列")
+        return (0, 0)
+
+    # 按联合主键去重，防止 DataFrame 内部重复行导致 IntegrityError
+    before_dedup = len(df)
+    df = df.drop_duplicates(subset=["ts_code", "end_date", "ann_date"], keep="last")
+    if len(df) < before_dedup:
+        print(f"DataFrame 内部去重：移除 {before_dedup - len(df)} 条重复记录")
+
+    with get_session() as session:
+        # 一次查询所有现有记录的联合主键
+        existing_rows = session.query(
+            StockForecast.ts_code, StockForecast.end_date, StockForecast.ann_date,
+        ).all()
+        existing = {tuple(row) for row in existing_rows}
+
+        new_list, updated_count = [], 0
+        now = datetime.now()
+
+        for _, row in df.iterrows():
+            ts_code = row["ts_code"]
+            end_date = row["end_date"]
+            ann_date = row["ann_date"]
+            key = (ts_code, end_date, ann_date)
+
+            if key in existing:
+                # 更新路径
+                fc = session.query(StockForecast).filter(
+                    StockForecast.ts_code == ts_code,
+                    StockForecast.end_date == end_date,
+                    StockForecast.ann_date == ann_date,
+                ).first()
+                if fc:
+                    for df_col, _type in _FORECAST_FIELDS:
+                        if df_col in row and _has_value(row[df_col]):
+                            setattr(fc, df_col, row[df_col])
+                    fc.updated_time = now
+                    updated_count += 1
+            else:
+                # 新增路径
+                kwargs = {
+                    "ts_code": ts_code,
+                    "end_date": end_date,
+                    "ann_date": ann_date,
+                    "created_time": now,
+                    "updated_time": now,
+                }
+                for df_col, _type in _FORECAST_FIELDS:
+                    if df_col in row and _has_value(row[df_col]):
+                        if df_col not in ("ts_code", "end_date", "ann_date"):
+                            kwargs[df_col] = row[df_col]
+                new_list.append(StockForecast(**kwargs))
+
+        if new_list:
+            session.add_all(new_list)
+
+        print(f"数据库写入完成：新增 {len(new_list)} 条，更新 {updated_count} 条")
+        return (len(new_list), updated_count)
+
+
+# ===================== 分红送股（dividend）字段映射与批量 upsert =====================
+# 官方 wctapi/documents/103.md 输出 16 字段，其中 base_date / base_share
+# 默认不显示，fetch 阶段在 fields 中显式请求，接口不返回时保持 NULL。
+_DIVIDEND_FIELDS = [
+    ("ts_code", str),
+    ("end_date", str),
+    ("ann_date", str),
+    ("div_proc", str),
+    ("stk_div", float),
+    ("stk_bo_rate", float),
+    ("stk_co_rate", float),
+    ("cash_div", float),
+    ("cash_div_tax", float),
+    ("record_date", str),
+    ("ex_date", str),
+    ("pay_date", str),
+    ("div_listdate", str),
+    ("imp_ann_date", str),
+    ("base_date", str),
+    ("base_share", float),
+]
+
+
+def upsert_stock_dividend(df) -> tuple:
+    """
+    批量 upsert 分红送股数据（联合主键 = ts_code + end_date + ann_date + div_proc）
+
+    四键保留同一分红年度从预案到实施的全部进度版本；同一主键若在 DataFrame
+    内重复，仅保留最后一条（keep="last"）。主键四列不允许为空，空值记录由
+    fetch 阶段过滤，不进入本函数。
+
+    参数:
+        df: 包含分红送股数据的 DataFrame，必须包含
+            'ts_code', 'end_date', 'ann_date', 'div_proc' 列
+            （其余字段缺失时该列保持 NULL，不强制要求齐全）
+    返回:
+        tuple: (新增数量, 更新数量)
+    """
+    required_cols = {"ts_code", "end_date", "ann_date", "div_proc"}
+    if not required_cols.issubset(set(df.columns)):
+        print(f"错误: DataFrame 必须包含 {required_cols} 列")
+        return (0, 0)
+
+    # 按联合主键去重，防止 DataFrame 内部重复行导致 IntegrityError
+    before_dedup = len(df)
+    df = df.drop_duplicates(
+        subset=["ts_code", "end_date", "ann_date", "div_proc"], keep="last"
+    )
+    if len(df) < before_dedup:
+        print(f"DataFrame 内部去重：移除 {before_dedup - len(df)} 条重复记录")
+
+    with get_session() as session:
+        # 一次查询所有现有记录的联合主键
+        existing_rows = session.query(
+            StockDividend.ts_code, StockDividend.end_date,
+            StockDividend.ann_date, StockDividend.div_proc,
+        ).all()
+        existing = {tuple(row) for row in existing_rows}
+
+        new_list, updated_count = [], 0
+        now = datetime.now()
+
+        for _, row in df.iterrows():
+            ts_code = row["ts_code"]
+            end_date = row["end_date"]
+            ann_date = row["ann_date"]
+            div_proc = row["div_proc"]
+            key = (ts_code, end_date, ann_date, div_proc)
+
+            if key in existing:
+                # 更新路径
+                dv = session.query(StockDividend).filter(
+                    StockDividend.ts_code == ts_code,
+                    StockDividend.end_date == end_date,
+                    StockDividend.ann_date == ann_date,
+                    StockDividend.div_proc == div_proc,
+                ).first()
+                if dv:
+                    for df_col, _type in _DIVIDEND_FIELDS:
+                        if df_col in row and _has_value(row[df_col]):
+                            setattr(dv, df_col, row[df_col])
+                    dv.updated_time = now
+                    updated_count += 1
+            else:
+                # 新增路径
+                kwargs = {
+                    "ts_code": ts_code,
+                    "end_date": end_date,
+                    "ann_date": ann_date,
+                    "div_proc": div_proc,
+                    "created_time": now,
+                    "updated_time": now,
+                }
+                for df_col, _type in _DIVIDEND_FIELDS:
+                    if df_col in row and _has_value(row[df_col]):
+                        if df_col not in ("ts_code", "end_date", "ann_date", "div_proc"):
+                            kwargs[df_col] = row[df_col]
+                new_list.append(StockDividend(**kwargs))
+
+        if new_list:
+            session.add_all(new_list)
+
+        print(f"数据库写入完成：新增 {len(new_list)} 条，更新 {updated_count} 条")
+        return (len(new_list), updated_count)
+
+
+# ===================== 股票回购（repurchase）字段映射与批量写入 =====================
+# 官方 doc_id=124 输出 9 字段，全部默认显示。本表采用自增 id 代理主键，
+# 按 9 个业务字段整体签名去重：官方样例中同一 ts_code/ann_date/end_date/proc
+# 会出现多笔不同 vol/amount 的明细，且 end_date 可能为 None、vol 可能为 NaN，
+# 不存在可靠的业务唯一键，因此没有 update 路径，只有「插入新签名」。
+_REPURCHASE_FIELDS = [
+    ("ts_code", str),
+    ("ann_date", str),
+    ("end_date", str),
+    ("proc", str),
+    ("exp_date", str),
+    ("vol", float),
+    ("amount", float),
+    ("high_limit", float),
+    ("low_limit", float),
+]
+
+_REPURCHASE_SIGN_COLS = [col for col, _type in _REPURCHASE_FIELDS]
+
+
+def _repurchase_norm(v):
+    """归一化签名值：NaN/NaT/None 统一为 None，日期字符串去掉 '-'，其余原样。"""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        return v.replace("-", "")
+    try:
+        if bool(pd.isna(v)):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return v
+
+
+def _repurchase_signature(row) -> tuple:
+    """按 9 个业务字段构造可哈希签名（row 为 pandas Series）。"""
+    return tuple(_repurchase_norm(row.get(col)) for col in _REPURCHASE_SIGN_COLS)
+
+
+def upsert_stock_repurchase(df) -> tuple:
+    """
+    按全字段签名去重后批量插入股票回购数据（自增 id 代理主键）。
+
+    名为 upsert，实为「增量插入」：本表无业务唯一键，无法定位已有行做
+    update，故只插入库内不存在的新签名，返回 (新增数, 0)。
+
+    去重规则：
+      - NaN / NaT / None 视为同一个空值；
+      - 日期字符串统一去掉 '-'（如 2018-10-10 → 20181010）；
+      - float 保留原值，不 round，避免改变原始数据；
+      - DataFrame 内重复取最后一条（keep="last"）；
+      - 与库内已有签名比较，已存在则跳过。
+
+    参数:
+        df: 含股票回购数据的 DataFrame；缺失的业务列会自动补空值参与签名
+    返回:
+        tuple: (新增数量, 0)
+    """
+    sign_cols = _REPURCHASE_SIGN_COLS
+    # 只保留 9 个业务列，缺失列补 NaN 以保证签名稳定
+    df = df.reindex(columns=sign_cols).copy()
+
+    before_dedup = len(df)
+    df = df.drop_duplicates(subset=sign_cols, keep="last")
+    if len(df) < before_dedup:
+        print(f"DataFrame 内部去重：移除 {before_dedup - len(df)} 条重复记录")
+
+    with get_session() as session:
+        # 一次查询库内全部 9 列，构造已有签名集合（无逐行 N+1 查询）
+        existing_rows = session.query(
+            *[getattr(StockRepurchase, col) for col in sign_cols]
+        ).all()
+        existing = {
+            tuple(_repurchase_norm(v) for v in row) for row in existing_rows
+        }
+
+        new_list = []
+        now = datetime.now()
+        for _, row in df.iterrows():
+            sig = _repurchase_signature(row)
+            if sig in existing:
+                continue
+            kwargs = {
+                col: _repurchase_norm(row.get(col)) for col in sign_cols
+            }
+            kwargs["created_time"] = now
+            kwargs["updated_time"] = now
+            new_list.append(StockRepurchase(**kwargs))
+            existing.add(sig)  # 同批内防重（drop_duplicates 之外的双保险）
+
+        if new_list:
+            session.add_all(new_list)
+
+        print(f"数据库写入完成：新增 {len(new_list)} 条，更新 0 条（全字段签名去重）")
+        return (len(new_list), 0)
+
+
+# ===================== 股东增减持（stk_holdertrade）字段映射与批量写入 =====================
+# 官方 doc_id=175 输出 14 字段，全部参与签名；其中 begin_date / close_date /
+# cur_stage 默认不显示，由 fetch 阶段在 fields 中显式请求（需实跑核实）。
+# 本表沿用 StockRepurchase 的「自增 id 代理主键 + 全字段签名增量插入」方案：
+# 同一公告日可出现多个股东、多个增减方向的多条明细，且股东名称等字段可为空，
+# 不存在可靠业务唯一键，故没有 update 路径，只插入库内不存在的新签名。
+_HOLDERTRADE_FIELDS = [
+    ("ts_code", str),
+    ("ann_date", str),
+    ("holder_name", str),
+    ("holder_type", str),
+    ("in_de", str),
+    ("change_vol", float),
+    ("change_ratio", float),
+    ("after_share", float),
+    ("after_ratio", float),
+    ("avg_price", float),
+    ("total_share", float),
+    ("begin_date", str),
+    ("close_date", str),
+    ("cur_stage", str),
+]
+
+_HOLDERTRADE_SIGN_COLS = [col for col, _type in _HOLDERTRADE_FIELDS]
+_HOLDERTRADE_DATE_COLS = ("ann_date", "begin_date", "close_date")
+
+
+def _holdertrade_norm(col: str, v):
+    """
+    按列归一化签名值：NaN/NaT/None 统一为 None；仅日期列去掉 '-'；
+    其余字符串（尤其 holder_name）原样保留，避免误删机构名称中的连字符。
+    """
+    if v is None:
+        return None
+    try:
+        if bool(pd.isna(v)):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(v, str):
+        return v.replace("-", "") if col in _HOLDERTRADE_DATE_COLS else v
+    return v
+
+
+def _holdertrade_signature(row) -> tuple:
+    """按全部业务字段构造可哈希签名（row 为 pandas Series）。"""
+    return tuple(
+        _holdertrade_norm(col, row.get(col)) for col in _HOLDERTRADE_SIGN_COLS
+    )
+
+
+def upsert_stock_holdertrade(df) -> tuple:
+    """
+    按全字段签名去重后批量插入股东增减持数据（自增 id 代理主键）。
+
+    名为 upsert，实为「增量插入」：本表无业务唯一键，无法定位已有行做
+    update，故只插入库内不存在的新签名，返回 (新增数, 0)。
+
+    去重规则：
+      - NaN / NaT / None 视为同一个空值；
+      - 日期列（ann_date / begin_date / close_date）统一去掉 '-'；
+      - 其余字符串原样保留，浮点字段不做 round，避免改变原始数据；
+      - DataFrame 内重复取最后一条（keep="last"）；
+      - 与库内已有签名比较，已存在则跳过。
+
+    参数:
+        df: 含股东增减持数据的 DataFrame；缺失的业务列会自动补空值参与签名
+    返回:
+        tuple: (新增数量, 0)
+    """
+    sign_cols = _HOLDERTRADE_SIGN_COLS
+    # 只保留业务列，缺失列补 NaN 以保证签名稳定
+    df = df.reindex(columns=sign_cols).copy()
+
+    before_dedup = len(df)
+    df = df.drop_duplicates(subset=sign_cols, keep="last")
+    if len(df) < before_dedup:
+        print(f"DataFrame 内部去重：移除 {before_dedup - len(df)} 条重复记录")
+
+    with get_session() as session:
+        # 一次查询库内全部业务列，构造已有签名集合（无逐行 N+1 查询）
+        existing_rows = session.query(
+            *[getattr(StockHolderTrade, col) for col in sign_cols]
+        ).all()
+        existing = {
+            tuple(_holdertrade_norm(col, v) for col, v in zip(sign_cols, row))
+            for row in existing_rows
+        }
+
+        new_list = []
+        now = datetime.now()
+        for _, row in df.iterrows():
+            sig = _holdertrade_signature(row)
+            if sig in existing:
+                continue
+            kwargs = {
+                col: _holdertrade_norm(col, row.get(col)) for col in sign_cols
+            }
+            kwargs["created_time"] = now
+            kwargs["updated_time"] = now
+            new_list.append(StockHolderTrade(**kwargs))
+            existing.add(sig)  # 同批内防重（drop_duplicates 之外的双保险）
+
+        if new_list:
+            session.add_all(new_list)
+
+        print(f"数据库写入完成：新增 {len(new_list)} 条，更新 0 条（全字段签名去重）")
+        return (len(new_list), 0)
+
+
+# ===================== 十大股东 / 十大流通股东字段映射与批量写入 =====================
+# 两个 Tushare 接口输出字段完全一致，统一写入 StockTop10Holder，用 source 区分。
+# source 必须参与签名：holder 与 floatholder 可能出现同报告期同股东的记录，
+# 若签名不含 source 会被误判为重复而丢数据。
+# hold_change：0=持股不变，NULL=新进股东；归一化只把 NaN/NaT/None 统一成 None，
+# 绝不 fillna(0)，也不对浮点字段 round，避免改变原始数据语义。
+_TOP10_FIELDS = [
+    ("source", str),
+    ("ts_code", str),
+    ("ann_date", str),
+    ("end_date", str),
+    ("holder_name", str),
+    ("holder_type", str),
+    ("hold_amount", float),
+    ("hold_ratio", float),
+    ("hold_float_ratio", float),
+    ("hold_change", float),
+]
+
+_TOP10_SIGN_COLS = [col for col, _type in _TOP10_FIELDS]
+_TOP10_DATE_COLS = ("ann_date", "end_date")
+
+
+def _top10_norm(col: str, v):
+    """
+    按列归一化签名值：NaN/NaT/None 统一为 None；仅日期列去掉 '-'；
+    其余字符串（尤其 holder_name）原样保留，避免误删机构名称中的连字符。
+    """
+    if v is None:
+        return None
+    try:
+        if bool(pd.isna(v)):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(v, str):
+        return v.replace("-", "") if col in _TOP10_DATE_COLS else v
+    return v
+
+
+def _top10_signature(row) -> tuple:
+    """按全部业务字段构造可哈希签名（row 为 pandas Series）。"""
+    return tuple(
+        _top10_norm(col, row.get(col)) for col in _TOP10_SIGN_COLS
+    )
+
+
+def upsert_stock_top10_holder(df, scope_end_date: str | None = None,
+                              scope_source: str | None = None) -> tuple:
+    """
+    按全字段签名去重后批量插入十大股东数据（自增 id 代理主键）。
+
+    名为 upsert，实为「增量插入」：本表无业务唯一键，只插入库内不存在的新签名，
+    返回 (新增数, 0)。
+
+    范围收窄：若未显式给 scope_*，则在本批数据的 (end_date, source) 各自唯一时
+    自动推断，把「查询库内已有签名」限定到该报告期 + 来源，避免每期都把整张表
+    （数十万行）读入内存。收窄查询同时包含 end_date IS NULL 的已有行，防止
+    报告期为空的脏数据被重复插入。调用方按「报告期 × 来源」分块写入即可。
+
+    参数:
+        df: 含十大股东数据的 DataFrame；缺失的业务列会自动补空值参与签名
+        scope_end_date: 本批数据对应的报告期 YYYYMMDD（可选）
+        scope_source: 本批数据来源 holder / floatholder（可选）
+    返回:
+        tuple: (新增数量, 0)
+    """
+    sign_cols = _TOP10_SIGN_COLS
+    df = df.reindex(columns=sign_cols).copy()
+
+    # 日期列先归一，保证自动推断出的 scope 与库内格式一致
+    for col in _TOP10_DATE_COLS:
+        df[col] = df[col].map(lambda v, _c=col: _top10_norm(_c, v))
+
+    before_dedup = len(df)
+    df = df.drop_duplicates(subset=sign_cols, keep="last")
+    if len(df) < before_dedup:
+        print(f"DataFrame 内部去重：移除 {before_dedup - len(df)} 条重复记录")
+
+    if df.empty:
+        print("无有效十大股东记录，跳过写入")
+        return (0, 0)
+
+    # 自动推断范围（仅在唯一值时启用，混合批次退回全库查询保证正确性）
+    if scope_end_date is None and df["end_date"].nunique(dropna=True) == 1:
+        scope_end_date = df["end_date"].dropna().iloc[0]
+    if scope_source is None and df["source"].nunique(dropna=True) == 1:
+        scope_source = df["source"].dropna().iloc[0]
+
+    with get_session() as session:
+        query = session.query(
+            *[getattr(StockTop10Holder, col) for col in sign_cols]
+        )
+        if scope_end_date is not None:
+            query = query.filter(or_(
+                StockTop10Holder.end_date == scope_end_date,
+                StockTop10Holder.end_date.is_(None),
+            ))
+        if scope_source is not None:
+            query = query.filter(or_(
+                StockTop10Holder.source == scope_source,
+                StockTop10Holder.source.is_(None),
+            ))
+        existing_rows = query.all()
+        existing = {
+            tuple(_top10_norm(col, v) for col, v in zip(sign_cols, row))
+            for row in existing_rows
+        }
+
+        new_list = []
+        now = datetime.now()
+        for _, row in df.iterrows():
+            sig = _top10_signature(row)
+            if sig in existing:
+                continue
+            kwargs = {
+                col: _top10_norm(col, row.get(col)) for col in sign_cols
+            }
+            kwargs["created_time"] = now
+            kwargs["updated_time"] = now
+            new_list.append(StockTop10Holder(**kwargs))
+            existing.add(sig)
+
+        if new_list:
+            session.add_all(new_list)
+
+        print(f"数据库写入完成：新增 {len(new_list)} 条，更新 0 条（全字段签名去重）")
+        return (len(new_list), 0)
+
+
 # ===================== 财务指标（fina_indicator）字段映射与批量 upsert =====================
 # 字段分三类处理：
 #   第一类（T1）：与 fina_indicator 接口字段完全一致，df 列名 = ORM 属性名，直接抓取
@@ -2106,15 +3238,10 @@ def upsert_stock_weekly(df) -> tuple:
 
 # ---- upsert 字段映射 (DataFrame列名 → StockWeeklyIndicator属性) ----
 _WEEKLY_INDICATOR_FIELDS = [
-    ("ma5", float),
-    ("ma60", float),
     ("dif", float),
     ("dea", float),
     ("macd_bar", float),
     ("cci", float),
-    ("boll_upper", float),
-    ("boll_mid", float),
-    ("boll_lower", float),
 ]
 
 
@@ -2280,20 +3407,24 @@ def upsert_stock_daily_basic(df) -> tuple:
         return (len(new_list), updated_count)
 
 
-# ===================== 因子库（factor_library）ORM 与批量 upsert =====================
-# StockFactor 类定义见上文 ORM 章节（__tablename__ = "factor_library"）
+# ===================== 因子库（stock_factor）ORM 与批量 upsert =====================
+# StockFactor 类定义见上文 ORM 章节（__tablename__ = "stock_factor"）
 
-# 因子库各因子列名（用于 upsert 时按列写值，name 视为总是更新的字段）
+# 因子库各单因子列名（用于 upsert 时按列写值，name 视为总是更新的字段）
 _FACTOR_FIELDS = (
     "size",
-    "valuation",
-    "volility",
-    "reverse",
-    "profit",
-    "growth",
+    "val_dv",
+    "val_ebs",
+    "vol",
+    "rvs",
+    "pft_roe",
+    "pft_margin",
+    "gth_tr",
+    "gth_op",
     "cash",
+    "manage",
     "supply",
-    "moat",
+    "compete",
 )
 
 

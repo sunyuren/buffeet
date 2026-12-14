@@ -11,11 +11,12 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import func
+from sqlalchemy import func, or_, update
 
 from database import (
     StockFactor,
     StockDailyBasic,
+    StockDividend,
     StockWeeklyIndicator,
     upsert_stock_factor,
     get_all_date,
@@ -124,7 +125,6 @@ def robust_z_to_score(x: pd.Series, alpha: float = 0.01) -> pd.Series:
 # 每个元素：(factor_name, factor_field, factor_type, factor_source)
 # factor_type: 规模、估值、波动率、反转、盈利、成长、现金
 # factor_field 为计算因子所需的对应底层数据表的列名；factor_source 为来源表。
-# 注：部分反转因子的 factor_field 为逻辑含义占位（如 "ma5 boll_mid ma60" 表示多字段合成），待具体实现时校准。
 FACTOR_REGISTRY = [
     # 规模因子
     ("总市值", "total_mv", "规模", "stock_daily_basic"),
@@ -143,11 +143,9 @@ FACTOR_REGISTRY = [
     ("周涨跌幅因子", "pct_chg", "波动率", "stock_weekly"),
     ("周成交额因子", "amount", "波动率", "stock_weekly"),
 
-    # 反转因子（来源 stock_weekly_indicator；乖离率 / BOLL %B 额外需 stock_weekly.close）
-    ("60周均线乖离率", "ma60", "反转", "stock_weekly_indicator"),
+    # 反转因子（来源 stock_weekly_indicator / stock_weekly）
     ("MACD深度(水下/水上)", "macd_bar", "反转", "stock_weekly_indicator"),
     ("CCI超卖", "cci", "反转", "stock_weekly_indicator"),
-    ("BOLL轨道位置", "boll_lower", "反转", "stock_weekly_indicator"),
 
     # 盈利因子（来源 stock_fina_indicator）
     ("年化净资产收益率", "roe_yearly", "盈利", "stock_fina_indicator"),
@@ -182,35 +180,46 @@ def cal_size_factor(
     start_date: str | None = None, end_date: str | None = None
 ) -> None:
     """
-    规模因子（自包含流程函数，逐交易日计算）。
+    规模因子（自包含流程函数，逐交易周计算）。
 
-    逐交易日截面计算规模因子并落库到 StockFactor.size：
-      1. 获取全部交易日序列并升序排序；
-      2. 获取全部股票清单（代码 / 名称 / 行业）；
-      3. 遍历每个交易日的截面：
-         - StockDailyBasic 取 total_mv / circ_mv；
-         - stock_fina_indicator 取最新一期年报的 total_revenue / operate_profit；
-         - 四项取以 10 为底对数（<= 0 的值先置 NaN，避免 -inf 污染标准化）：
-             总市值、总收入       -> 全市场统一稳健标准化；
-             流通市值、营业利润   -> 按行业分组、行业内比较后排名百分比归一化
-                                   （rank_to_score，alpha=0.1）；
-         - 加权合成 size = 4*总市值 + 1*流通市值 + 2*总收入 + 1*营业利润
-           （权重和 8，缺项按有效权重归一），结果向下取整为 int 落库。
+    定位：size 仅作为**风险暴露**控制，不贡献选股收益。故采用单一、可解释的
+    口径——近 4 周平均总市值的 log10 全市场稳健标准化；不引入营收/利润等
+    经营体量，也不做行业中性化（绝对规模本身就是需要控制的暴露）。
+
+    逐交易日截面计算并落库到 StockFactor.size：
+      1. 取统一周频截面序列（get_all_date），按起止日期确定落库目标；
+      2. 遍历截面，每个截面仅查询当日 total_mv，与内存中最近
+         SIZE_MV_WEEKS(=4) 期一起按 ts_code 求算术平均（非正/缺失周不参与）；
+      3. 对 4 周均值取 log10，全市场 robust_z_to_score(alpha=0.01)
+         映射到 [-100, 100]，向下取整为 int 落库；
+      4. 方向保持不变：分数越高 = 总市值越大。
+
+    用 4 周均值而非单日值，可抑制单周停牌、异动或数据毛刺带来的分数跳动。
+    前视偏差防护：窗口只含 td 及之前的截面；指定 start_date 做增量重算时，
+    自动向前预热 SIZE_MV_WEEKS-1 期，保证第一个目标截面也用足 4 周数据。
+
     start_date / end_date 限定计算范围（如某周），默认 None 时为全量。
     """
-    # ---- 1. 交易日序列（升序）----
-    trade_date = get_all_date()
-    if trade_date is not None and (
-        len(trade_date) < 2 or trade_date != sorted(trade_date)
-    ):
-        trade_date = sorted(trade_date)
-    # 按日期范围过滤（增量计算支持）
-    if start_date is not None or end_date is not None:
-        trade_date = [
-            t for t in trade_date
-            if (start_date is None or t >= start_date)
-            and (end_date is None or t <= end_date)
-        ]
+    size_mv_weeks = 4
+
+    # ---- 1. 周频截面序列 + 增量预热窗口 ----
+    all_dates = sorted(get_all_date() or [])
+    if not all_dates:
+        return
+    target_dates = [
+        t for t in all_dates
+        if (start_date is None or t >= start_date)
+        and (end_date is None or t <= end_date)
+    ]
+    if not target_dates:
+        return
+    first_idx = all_dates.index(target_dates[0])
+    warm_idx = max(0, first_idx - (size_mv_weeks - 1))
+    loop_dates = [
+        t for t in all_dates[warm_idx:]
+        if end_date is None or t <= end_date
+    ]
+    target_set = set(target_dates)
 
     # ---- 2. 股票清单：ts_code -> (name, industry) ----
     stocks = get_all_stocks()
@@ -219,307 +228,579 @@ def cal_size_factor(
         for s in stocks
     }
 
-    weights = {
-        "total_mv": 4,
-        "circ_mv": 1,
-        "total_revenue": 2,
-        "operate_profit": 1,
-    }
+    # 滚动窗口：每项为当周 [ts_code, total_mv]，仅保留最近 size_mv_weeks 期
+    history: list[pd.DataFrame] = []
 
-    for td in trade_date:
-        # ---- 3.1 当日市值截面 ----
-        mv_df = get_daily_basic_by_trade_date(trade_date=td)
+    for td in loop_dates:
+        # ---- 3.1 当日市值截面（唯一一次 DB 查询，仅取 3 列）----
+        mv_df = get_daily_basic_by_trade_date(
+            trade_date=td, fields=["ts_code", "trade_date", "total_mv"]
+        )
         if mv_df is None or mv_df.empty:
             continue
-        mv_df = mv_df[mv_df["ts_code"].isin(stock_info)].copy()
+        cur = mv_df[["ts_code", "total_mv"]].copy()
+        cur = cur[cur["ts_code"].isin(stock_info)]
+        cur["total_mv"] = pd.to_numeric(cur["total_mv"], errors="coerce")
+        # 非正值置 NaN：不参与均值，避免 0/负值把 4 周均值拉低
+        cur["total_mv"] = cur["total_mv"].where(cur["total_mv"] > 0)
+        cur = cur.drop_duplicates(subset=["ts_code"], keep="first")
+        history.append(cur)
+        history = history[-size_mv_weeks:]
 
-        # 兜底列存在性
-        for col in ("total_mv", "circ_mv"):
-            if col not in mv_df.columns:
-                mv_df[col] = np.nan
+        if td not in target_set:
+            continue  # 预热期只滚动窗口，不落库
 
-        # ---- 3.2 当日及之前最新一期财务截面 ----
-        try:
-            td_date = datetime.strptime(td, "%Y%m%d")
-            start_ann = (td_date.replace(year=td_date.year - 1)).strftime("%Y%m%d")
-        except Exception:
-            start_ann = None
-        fina_df = get_fina_indicator_by_ann_date(
-            start_ann_date=start_ann, end_ann_date=td
-        )
-        if fina_df is not None and not fina_df.empty:
-            for col in ("total_revenue", "operate_profit", "end_date"):
-                if col not in fina_df.columns:
-                    fina_df[col] = np.nan
-            fina_df = fina_df[
-                fina_df["end_date"].astype(str).str.endswith("1231")
-            ].copy()
-            fina_df = (
-                fina_df.sort_values("end_date")
-                .groupby("ts_code", as_index=False)
-                .tail(1)
-            )
-            fina_df = fina_df[fina_df["ts_code"].isin(stock_info)].copy()
-        else:
-            fina_df = pd.DataFrame(
-                columns=["ts_code", "total_revenue", "operate_profit"]
-            )
+        # ---- 3.2 近 4 周（不足则按实际有效周数）平均总市值 ----
+        stacked = pd.concat(history, ignore_index=True)
+        mv_mean = stacked.groupby("ts_code", as_index=False)["total_mv"].mean()
 
-        # ---- 3.3 合并当日截面 + 行业 ----
-        section = mv_df[["ts_code", "total_mv", "circ_mv"]].copy()
-        section = section.merge(
-            fina_df[["ts_code", "total_revenue", "operate_profit"]],
-            on="ts_code",
-            how="left",
-        )
-        section["name"] = section["ts_code"].map(lambda c: stock_info[c][0])
-        section["industry"] = section["ts_code"].map(lambda c: stock_info[c][1])
-
-        # ---- 3.4 对数变换（底数 10）----
-        # 注意：total_revenue / operate_profit 可能为 0 或负值——log10(0) = -inf、
-        # log10(负数) = NaN。必须先把 <=0 置 NaN，否则 -inf 会进入后续标准化，
-        # 当其占比达到 alpha 时会使 robust_z_to_score 整列归零，进而把 size 的
-        # 加权平均稀释（曾导致值域由 ±100 塌陷为 ±75）。
-        # 口径与波动率因子对 amount 的处理保持一致：先取 log10，再 .where(> 0)。
-        for col in (
-            "total_mv",
-            "circ_mv",
-            "total_revenue",
-            "operate_profit",
-        ):
-            raw = section[col].astype(float)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                log_val = np.log10(raw)
-            section[col + "_log"] = log_val.where(raw > 0)
-
-        # ---- 3.5 稳健标准化 ----
-        # 总市值 / 总收入：全市场统一标准化
-        section["total_mv_score"] = robust_z_to_score(section["total_mv_log"])
-        section["total_revenue_score"] = robust_z_to_score(section["total_revenue_log"])
-        # 流通市值 / 营业利润：按行业分组、行业内比较后排名百分比归一化
-        section["circ_mv_score"] = section.groupby("industry")["circ_mv_log"].transform(
-            lambda s: rank_to_score(s, alpha=0.1)
-        )
-        section["operate_profit_score"] = section.groupby("industry")[
-            "operate_profit_log"
-        ].transform(lambda s: rank_to_score(s, alpha=0.1))
-
-        # ---- 3.6 加权合成（缺项按有效权重归一）----
-        score_cols = {
-            "total_mv_score": "total_mv",
-            "circ_mv_score": "circ_mv",
-            "total_revenue_score": "total_revenue",
-            "operate_profit_score": "operate_profit",
-        }
-        numerator = pd.Series(0.0, index=section.index)
-        denom = pd.Series(0.0, index=section.index)
-        for sc, base in score_cols.items():
-            w = weights[base]
-            valid = section[sc].notna()
-            numerator = numerator + np.where(valid, section[sc] * w, 0.0)
-            denom = denom + np.where(valid, w, 0.0)
-
+        # ---- 3.3 log10 + 全市场稳健标准化 -> [-100, 100] ----
         with np.errstate(divide="ignore", invalid="ignore"):
-            size_raw = np.where(denom > 0, numerator / denom, np.nan)
-        section["size"] = size_raw
+            ln_mv = np.log10(mv_mean["total_mv"])
+        score = robust_z_to_score(ln_mv, alpha=0.01)
 
-        # 向下取整为 int（对齐 StockFactor.size 的 Integer 类型）
-        section["size_int"] = section["size"].apply(
+        # ---- 3.4 向下取整为 int（对齐 StockFactor.size 的 Integer 类型）----
+        size_int = score.apply(
             lambda v: int(np.floor(v)) if pd.notna(v) else None
         )
 
-        # ---- 3.7 组装落库 DataFrame ----
-        out_df = pd.DataFrame(
-            {
-                "ts_code": section["ts_code"],
-                "name": section["name"],
-                "industry": section["industry"],
-                "trade_date": td,
-                "size": section["size_int"],
-            }
-        )
+        # ---- 3.5 组装落库 DataFrame（用 .values 规避索引不对齐）----
+        out_df = pd.DataFrame({
+            "ts_code": mv_mean["ts_code"].values,
+            "name": mv_mean["ts_code"].map(lambda c: stock_info[c][0]).values,
+            "industry": mv_mean["ts_code"].map(lambda c: stock_info[c][1]).values,
+            "trade_date": td,
+            "size": size_int.values,
+        })
         out_df = out_df[out_df["size"].notna()]
-        # 确保 size 为 python int（非 numpy int / float），避免 ORM 类型不匹配
-        out_df["size"] = out_df["size"].astype(int)
-
         if out_df.empty:
             continue
+        out_df["size"] = out_df["size"].astype(int)
         upsert_stock_factor(out_df)
         print(
-            f"[cal_size_factor] trade_date={td} 写入规模因子 {len(out_df)} 条"
+            f"[cal_size_factor] trade_date={td} 写入规模因子 {len(out_df)} 条 "
+            f"(近{len(history)}周市值均值)"
         )
 
 
-def cal_valuation_factor(
-    start_date: str | None = None, end_date: str | None = None
-) -> None:
-    """
-    估值因子（自包含流程函数，逐交易日计算）。
+# ======================================================================
+# 估值因子：无状态私有辅助（cal_val_dv_factor / cal_val_ebs_factor 共用）
+# ======================================================================
 
-    逐交易日截面计算估值因子并落库到 StockFactor.valuation（四子项权重 2:2:1:1）：
-      1. 获取全部交易日序列并升序排序；
-      2. 获取全部股票清单（代码 / 名称 / 行业）；
-      3. 遍历每个交易日的截面，查询 StockDailyBasic 的估值底数：
-         - dv_ttm（股息率，权重2，不变）：不取倒数，50% 行业内稳健标准化
-           + 50% 全市场稳健标准化（robust_z_to_score，alpha=0.1），兼顾行业相对与全市场绝对；
-         - pe_ttm（市盈率，权重2）：先取倒数(1/x，非正值转 NaN，价值方向：
-           低估值 -> 高分)，再减行业均值（行业中性化），最后全市场稳健标准化
-           （robust_z_to_score，alpha=0.05）；
-         - pb（市净率，权重1）：取倒数（价值方向），按行业分组、行业内排名
-           百分比归一化（rank_to_score，alpha=0.1，行业中性化）；
-         - ps_ttm（市销率，权重1）：取倒数（价值方向），按行业分组、行业内排名
-           百分比归一化（rank_to_score，alpha=0.1，行业中性化）；
-      4. 加权合成 valuation = 2*股息率 + 2*市盈率 + 1*市净率 + 1*市销率
-         （权重和 6，缺项按有效权重归一），结果向下取整为 int 落库。
-    start_date / end_date 限定计算范围（如某周），默认 None 时为全量。
-    """
-    # ---- 1. 交易日序列（升序）----
+
+def _val_window(start_date, end_date):
+    """返回 (周频截面序列, 起止下标)；窗口内无有效截面时序列为 None。"""
     trade_date = get_all_date()
     if trade_date is not None and (
         len(trade_date) < 2 or trade_date != sorted(trade_date)
     ):
         trade_date = sorted(trade_date)
-    # 按日期范围过滤（增量计算支持）
-    if start_date is not None or end_date is not None:
-        trade_date = [
-            t for t in trade_date
-            if (start_date is None or t >= start_date)
-            and (end_date is None or t <= end_date)
-        ]
+    if not trade_date:
+        return None, 0, 0
+    start_idx, end_idx = 0, len(trade_date) - 1
+    if start_date is not None:
+        start_idx = next(
+            (i for i, t in enumerate(trade_date) if t >= start_date),
+            len(trade_date),
+        )
+    if end_date is not None:
+        end_idx = max(
+            (i for i, t in enumerate(trade_date) if t <= end_date), default=-1
+        )
+    if start_idx >= len(trade_date) or start_idx > end_idx:
+        return None, 0, 0
+    return trade_date, start_idx, end_idx
 
-    # ---- 2. 股票清单：ts_code -> (name, industry) ----
-    stocks = get_all_stocks()
-    stock_info = {
-        s.ts_code: (s.name, s.industry if s.industry else "未知")
-        for s in stocks
-    }
 
-    weights = {
-        "dv_ttm": 2,
-        "pe_ttm": 1,
-        "pb": 1,
-        "ps_ttm": 1,
-    }
+def _val_stock_info():
+    """ts_code -> (name, industry, list_date)。"""
+    info = {}
+    for s in get_all_stocks():
+        ld = getattr(s, "list_date", None)
+        info[s.ts_code] = (
+            s.name,
+            s.industry if s.industry else "未知",
+            str(ld).replace("-", "") if ld is not None else "",
+        )
+    return info
 
-    for td in trade_date:
-        # ---- 3.1 当日估值截面 ----
+
+def _val_pull(table, td_key, cs, size):
+    """按 (截面日 -> ts_code 索引 Series) 映射当期向量；缺表返回全 NaN。"""
+    m = table.get(td_key)
+    if m is None:
+        return np.full(size, np.nan)
+    return pd.Series(cs).map(m).to_numpy(dtype=float)
+
+
+def _val_rolling_pct(trade_date, stock_info, specs, weeks, min_periods):
+    """
+    一次性预加载周频截面估值字段并计算滚动百分位。
+
+    specs: [(输出名, StockDailyBasic 源列名, 是否取倒数)]
+    返回 {输出名: {截面日 YYYYMMDD: 以 ts_code 为索引的百分位 Series}}。
+    窗口只含当前及历史截面，天然无前视；当期原值缺失显式置 NaN。
+    """
+    src_cols = sorted({src for _, src, _ in specs})
+    frames = []
+    with get_session() as session:
+        for i in range(0, len(trade_date), 400):
+            chunk = trade_date[i:i + 400]
+            q = session.query(
+                StockDailyBasic.ts_code, StockDailyBasic.trade_date,
+                *[getattr(StockDailyBasic, c) for c in src_cols],
+            ).filter(StockDailyBasic.trade_date.in_(chunk))
+            frames.append(pd.read_sql(q.statement, session.bind))
+    hist = (
+        pd.concat(frames, ignore_index=True)
+        if frames else
+        pd.DataFrame(columns=["ts_code", "trade_date", *src_cols])
+    )
+    out = {name: {} for name, _, _ in specs}
+    if hist.empty:
+        return out
+    hist = hist[hist["ts_code"].isin(stock_info)].copy()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for name, src, inverse in specs:
+            v = pd.to_numeric(hist[src], errors="coerce").to_numpy(dtype=float)
+            hist[name] = np.where(v > 0, 1.0 / v, np.nan) if inverse else v
+    hist = hist.sort_values(["ts_code", "trade_date"])
+    grp = hist.groupby("ts_code", sort=False)
+    for name, _, _ in specs:
+        pct_col = f"_{name}_pct"
+        hist[pct_col] = grp[name].transform(
+            lambda s: s.rolling(weeks, min_periods=min_periods).rank(pct=True)
+        )
+        hist.loc[hist[name].isna(), pct_col] = np.nan
+    for d, g in hist.groupby("trade_date"):
+        gi = g.set_index("ts_code")
+        for name, _, _ in specs:
+            out[name][str(d)] = gi[f"_{name}_pct"]
+    return out
+
+
+def _val_to_int(values):
+    """因子浮点分转入库整数（向下取整），缺失转 None。"""
+    return np.array(
+        [int(np.floor(v)) if np.isfinite(v) else None for v in values],
+        dtype=object,
+    )
+
+
+def cal_val_dv_factor(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    return_df: bool = False,
+) -> "pd.DataFrame | None":
+    """
+    股息率因子 val_dv（可独立运行/测试，逐周频截面计算并单独落库）。
+
+    R1 股息率百分位：dv_ttm 过去 3 年（156 个周频截面、至少 104 个有效值）
+      的滚动百分位，映射 (pct*2-1)*100 到 [-100,100]，权重 1。
+    R2 静态股息率：当期 dv_ttm，全市场 robust_z_to_score(alpha=0.05)，权重 1。
+    R3 行业内股息率：当期 dv_ttm 行业内（全部股票，含 0 值）
+      robust_z_to_score(alpha=0.05)，权重 1。
+    R4 分红稳定性：StockDividend 取 div_proc='实施'、ann_date<=td，按
+      end_date 年份归属年度加总 cash_div_tax（同年多次分红合并）。
+      Y 为截至截面日最近一个已公告年报（end_date 年末）的完整年度，
+      取近三年 {Y-2, Y-1, Y} 两次同比：>+10% 有效增长(+1)、<-10% 有效
+      下降(-1)、其余持平(0)。组合打分：
+        两次增长 100；一次增长一次持平 60；两次持平 20；
+        一次增长一次下滑 0；一次持平一次下滑 -20；两次下滑 -60；
+        两年或三年未分红 -100（仅一年为 0 时，分母为 0 的该次同比
+        记为有效下降，按分档处理而不直接 -100）。权重 1。
+    合成：按权重加权平均、缺项按有效权重归一（全项有效即
+      (R1+R2+R3+R4)/4），值域 [-100,100]。
+
+    前视偏差：三年窗口只含当前及历史周频截面；分红仅用 ann_date<=td
+    的记录；行业统计量取当日截面。
+
+    参数:
+        start_date / end_date : 限定写入/输出窗口，默认 None 为全量。
+        return_df : True 时不落库，返回 ts_code/trade_date/industry/
+          val_dv/val_dv_raw；False 时写入 StockFactor.val_dv。
+    """
+    DV_W = (1.0, 1.0, 1.0, 1.0)
+    DV_ROLL_WEEKS = 156            # 过去三年 ≈ 3*52 个周频截面
+    DV_ROLL_MIN_PERIODS = 104      # 窗口内至少约 2 年有效值
+    DIV_GROWTH_THRESHOLD = 0.10    # 同比 ±10% 判定有效增长/下降
+    SCORE_ALPHA = 0.05
+
+    trade_date, start_idx, end_idx = _val_window(start_date, end_date)
+    if trade_date is None:
+        print("[cal_val_dv_factor] 窗口内无截面，跳过")
+        return pd.DataFrame() if return_df else None
+    stock_info = _val_stock_info()
+
+    # ---- 预加载 A：分红「实施」记录（逐条保留，按 ann_date 排序做 PIT）----
+    with get_session() as session:
+        div_q = session.query(
+            StockDividend.ts_code, StockDividend.end_date,
+            StockDividend.ann_date, StockDividend.div_proc,
+            StockDividend.cash_div_tax,
+        )
+        div_raw = pd.read_sql(div_q.statement, session.bind)
+    if div_raw is None or div_raw.empty:
+        div_raw = pd.DataFrame(
+            columns=["ts_code", "end_date", "ann_date", "div_proc",
+                     "cash_div_tax"]
+        )
+    div_raw = div_raw[
+        div_raw["div_proc"].astype(str).str.strip() == "实施"
+    ].copy()
+    div_raw["ann_date"] = (
+        div_raw["ann_date"].astype(str).str.replace("-", "", regex=False)
+    )
+    _valid = div_raw["ann_date"].map(
+        lambda v: isinstance(v, str) and len(v) == 8 and v.isdigit()
+    )
+    div_raw = div_raw[_valid].copy()
+    div_raw["year"] = (
+        div_raw["end_date"].astype(str)
+        .str.replace("-", "", regex=False).str[:4]
+    )
+    div_raw["is_annual"] = (
+        div_raw["end_date"].astype(str)
+        .str.replace("-", "", regex=False).str[-4:] == "1231"
+    )
+    div_raw["cash_div_tax"] = pd.to_numeric(
+        div_raw["cash_div_tax"], errors="coerce"
+    )
+    div_raw = div_raw.dropna(subset=["cash_div_tax"])
+    div_raw = div_raw.sort_values("ann_date")
+    div_ann = div_raw["ann_date"].to_numpy(dtype=str)
+
+    # ---- 预加载 B：dv_ttm 过去三年滚动百分位 ----
+    dv_pct_by_date = _val_rolling_pct(
+        trade_date, stock_info, [("dv", "dv_ttm", False)],
+        DV_ROLL_WEEKS, DV_ROLL_MIN_PERIODS,
+    )["dv"]
+
+    print(
+        f"[cal_val_dv_factor] 预加载：分红实施 {len(div_raw)} 条 / "
+        f"dv_ttm 三年百分位截面 {len(dv_pct_by_date)} 期；截面窗口 "
+        f"{trade_date[start_idx]}~{trade_date[end_idx]} "
+        f"共 {end_idx - start_idx + 1} 期"
+    )
+
+    collected: list[pd.DataFrame] = []
+    for cur_idx in range(start_idx, end_idx + 1):
+        td = trade_date[cur_idx]
+        td_str = str(td)
         val_df = get_daily_basic_by_trade_date(trade_date=td)
         if val_df is None or val_df.empty:
             continue
         val_df = val_df[val_df["ts_code"].isin(stock_info)].copy()
+        if val_df.empty:
+            continue
+        if "dv_ttm" not in val_df.columns:
+            val_df["dv_ttm"] = np.nan
+        codes = val_df["ts_code"].to_numpy()
+        n = len(val_df)
+        val_df["name"] = [stock_info[c][0] for c in codes]
+        val_df["industry"] = [stock_info[c][1] for c in codes]
+        ind = val_df["industry"].to_numpy()
+        dv = pd.to_numeric(val_df["dv_ttm"], errors="coerce")
 
-        # 兜底列存在性
-        for col in ("dv_ttm", "pe_ttm", "pb", "ps_ttm"):
-            if col not in val_df.columns:
-                val_df[col] = np.nan
+        # ===== R1 股息率百分位 =====
+        d1 = (_val_pull(dv_pct_by_date, td_str, codes, n) * 2 - 1) * 100.0
 
-        # ---- 3.2 倒数变换（pe / pb / ps_ttm 取 1/x，非正值转 NaN，价值方向）----
-        # dv_ttm 不取倒数；pe_ttm / pb / ps_ttm 取倒数（低估 -> 高分，价值方向）
-        inv_cols = ("pe_ttm", "pb", "ps_ttm")
-        for col in inv_cols:
-            with np.errstate(divide="ignore", invalid="ignore"):
-                inv = np.where(
-                    val_df[col].astype(float) > 0,
-                    1.0 / val_df[col].astype(float),
-                    np.nan,
-                )
-            val_df[col + "_inv"] = inv
-        # 行业（用于落库）
-        val_df["name"] = val_df["ts_code"].map(lambda c: stock_info[c][0])
-        val_df["industry"] = val_df["ts_code"].map(lambda c: stock_info[c][1])
+        # ===== R2 静态股息率（全市场）=====
+        d2 = robust_z_to_score(dv, alpha=SCORE_ALPHA).to_numpy(dtype=float)
 
-        # ---- 3.3 归一化 ----
-        # dv_ttm：50% 行业内稳健标准化 + 50% 全市场稳健标准化（兼顾行业相对与全市场绝对）
-        dv_ind = val_df.groupby("industry")["dv_ttm"].transform(
-            lambda s: robust_z_to_score(s, alpha=0.05))
-        dv_all = robust_z_to_score(val_df["dv_ttm"].astype(float), alpha=0.05)
-        val_df["dv_ttm_score"] = 0.5 * dv_ind + 0.5 * dv_all
-        # pe_ttm：取倒数(价值方向) -> 减行业均值(行业中性化) -> 全市场稳健标准化
-        pe_inv = val_df["pe_ttm_inv"].astype(float)
-        pe_centered = pe_inv - val_df.groupby("industry")["pe_ttm_inv"].transform("mean")
-        val_df["pe_ttm_score"] = robust_z_to_score(pe_centered, alpha=0.05)
-        # pb / ps_ttm：取倒数(价值方向) -> 按行业分组、行业内排名百分比归一化（行业中性化）
-        val_df["pb_score"] = val_df.groupby("industry")["pb_inv"].transform(
-            lambda s: rank_to_score(s, alpha=0.1))
-        val_df["ps_ttm_score"] = val_df.groupby("industry")["ps_ttm_inv"].transform(
-            lambda s: rank_to_score(s, alpha=0.1))
+        # ===== R3 行业内股息率 =====
+        d3 = pd.DataFrame({
+            "industry": ind, "dv": dv.to_numpy(),
+        }).groupby("industry")["dv"].transform(
+            lambda s: robust_z_to_score(s, alpha=SCORE_ALPHA)
+        ).to_numpy(dtype=float)
 
-        # ---- 3.4 加权合成（缺项按有效权重归一）----
-        score_cols = {
-            "dv_ttm_score": "dv_ttm",
-            "pe_ttm_score": "pe_ttm",
-            "pb_score": "pb",
-            "ps_ttm_score": "ps_ttm",
-        }
-        numerator = pd.Series(0.0, index=val_df.index)
-        denom = pd.Series(0.0, index=val_df.index)
-        for sc, base in score_cols.items():
-            w = weights[base]
-            valid = val_df[sc].notna()
-            numerator = numerator + np.where(valid, val_df[sc] * w, 0.0)
-            denom = denom + np.where(valid, w, 0.0)
-
+        # ===== R4 分红稳定性（按报表期 end_date 年度，近三年两次同比）=====
+        # Y = 截至截面日最近已公告年报的年度（避免年初用尚未公告的当年）
+        hi = np.searchsorted(div_ann, td_str, side="right")
+        d_pit = div_raw.iloc[:hi]
+        annual_years = d_pit.loc[d_pit["is_annual"], "year"]
+        Y = int(annual_years.max()) if not annual_years.empty else int(td_str[:4]) - 1
+        years = [str(Y - 2), str(Y - 1), str(Y)]
+        d_win = d_pit[d_pit["year"].isin(years)]
+        a = np.zeros((n, 3), dtype=float)
+        if not d_win.empty:
+            piv = d_win.pivot_table(
+                index="ts_code", columns="year",
+                values="cash_div_tax", aggfunc="sum",
+            )
+            for j, y in enumerate(years):
+                if y in piv.columns:
+                    a[:, j] = (
+                        pd.Series(codes).map(piv[y]).fillna(0.0).to_numpy()
+                    )
+        a0, a1, a2 = a[:, 0], a[:, 1], a[:, 2]
+        n_zero = (
+            (a0 <= 0).astype(int) + (a1 <= 0).astype(int)
+            + (a2 <= 0).astype(int)
+        )
         with np.errstate(divide="ignore", invalid="ignore"):
-            valuation_raw = np.where(denom > 0, numerator / denom, np.nan)
-        val_df["valuation"] = valuation_raw
-
-        # 向下取整为 int（对齐 StockFactor.valuation 的 Integer 类型）
-        val_df["valuation_int"] = val_df["valuation"].apply(
-            lambda v: int(np.floor(v)) if pd.notna(v) else None
+            # 上一年为 0（分母 0）时该次同比记为有效下降
+            g1 = np.where(a0 > 0, a1 / a0 - 1.0, -1.0)
+            g2 = np.where(a1 > 0, a2 / a1 - 1.0, -1.0)
+        s1 = np.where(
+            g1 > DIV_GROWTH_THRESHOLD, 1,
+            np.where(g1 < -DIV_GROWTH_THRESHOLD, -1, 0),
         )
-
-        # ---- 3.5 组装落库 DataFrame ----
-        out_df = pd.DataFrame(
-            {
-                "ts_code": val_df["ts_code"],
-                "name": val_df["name"],
-                "industry": val_df["industry"],
-                "trade_date": td,
-                "valuation": val_df["valuation_int"],
-            }
+        s2 = np.where(
+            g2 > DIV_GROWTH_THRESHOLD, 1,
+            np.where(g2 < -DIV_GROWTH_THRESHOLD, -1, 0),
         )
-        # 仅保留有估值分的记录
-        out_df = out_df[out_df["valuation"].notna()]
+        # (s1,s2) 编码 0..8，行优先：s=-1/0/1 -> 0/1/2
+        pair = (s1 + 1) * 3 + (s2 + 1)
+        d4 = np.array([
+            -60.0,   # (-1,-1) 两次下滑
+            -20.0,   # (-1, 0) 一次持平一次下滑
+            0.0,     # (-1, 1) 一次增长一次下滑
+            -20.0,   # ( 0,-1) 一次持平一次下滑
+            20.0,    # ( 0, 0) 两次持平
+            60.0,    # ( 0, 1) 一次有效增长一次持平
+            0.0,     # ( 1,-1) 一次增长一次下滑
+            60.0,    # ( 1, 0) 一次有效增长一次持平
+            100.0,   # ( 1, 1) 连续两次增长
+        ])[pair]
+        d4 = np.where(n_zero >= 2, -100.0, d4)
+        d4 = np.clip(d4, -100.0, 100.0)
+
+        # ===== 合成：按权重加权平均，缺项按有效权重归一 =====
+        num = np.zeros(n)
+        den = np.zeros(n)
+        for sc, w in zip((d1, d2, d3, d4), DV_W):
+            valid = np.isfinite(sc)
+            num += np.where(valid, np.nan_to_num(sc, nan=0.0) * w, 0.0)
+            den += np.where(valid, w, 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val_dv = np.where(den > 0, num / den, np.nan)
+        val_dv = np.clip(val_dv, -100.0, 100.0)
+
+        dv_int = _val_to_int(val_dv)
+        if return_df:
+            collected.append(pd.DataFrame({
+                "ts_code": codes,
+                "trade_date": td_str,
+                "industry": val_df["industry"].to_numpy(),
+                "val_dv": dv_int,
+                "val_dv_raw": val_dv,
+            }))
+            continue
+
+        out_df = pd.DataFrame({
+            "ts_code": codes,
+            "name": val_df["name"].to_numpy(),
+            "industry": val_df["industry"].to_numpy(),
+            "trade_date": td,
+            "val_dv": dv_int,
+        })
+        out_df = out_df[out_df["val_dv"].notna()]
         if out_df.empty:
             continue
-        out_df["valuation"] = out_df["valuation"].astype(int)
         upsert_stock_factor(out_df)
         print(
-            f"[cal_valuation_factor] trade_date={td} 写入估值因子 {len(out_df)} 条"
+            f"[cal_val_dv_factor] trade_date={td} "
+            f"写入 val_dv {len(out_df)} 条"
         )
+
+    if return_df:
+        cols = ["ts_code", "trade_date", "industry", "val_dv", "val_dv_raw"]
+        if not collected:
+            return pd.DataFrame(columns=cols)
+        return pd.concat(collected, ignore_index=True)[cols]
+    return None
+
+
+def cal_val_ebs_factor(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    return_df: bool = False,
+) -> "pd.DataFrame | None":
+    """
+    相对估值因子 val_ebs（可独立运行/测试，逐周频截面计算并单独落库）。
+
+    R1/R2/R3 时序百分位：ep=1/pe_ttm、bp=1/pb、sp=1/ps_ttm（原值>0），
+      过去 60 个周频截面的滚动百分位（至少 30 个有效值），
+      映射 (pct*2-1)*100 到 [-100,100]。
+    R4/R5/R6 行业中性化排名：ep/bp/sp 减去当日行业中位数后，在全市场做
+      rank_to_score(alpha=0.05)（值越大分越高）。
+    合成：[2*max(R1,R2,R3) + mid(R1,R2,R3) + max(R4,R5,R6)
+           + 2*mid(R4,R5,R6)] / 6；max/mid 跳过 NaN，缺项按有效权重
+      归一，全缺为 NaN，值域 [-100,100]。
+
+    参数:
+        start_date / end_date : 限定写入/输出窗口，默认 None 为全量。
+        return_df : True 时不落库，返回 ts_code/trade_date/industry/
+          val_ebs/val_ebs_raw；False 时写入 StockFactor.val_ebs。
+    """
+    EBS_ROLL_WEEKS = 60
+    EBS_ROLL_MIN_PERIODS = 30
+    SCORE_ALPHA = 0.05
+
+    trade_date, start_idx, end_idx = _val_window(start_date, end_date)
+    if trade_date is None:
+        print("[cal_val_ebs_factor] 窗口内无截面，跳过")
+        return pd.DataFrame() if return_df else None
+    stock_info = _val_stock_info()
+
+    pct_maps = _val_rolling_pct(
+        trade_date, stock_info,
+        [("ep", "pe_ttm", True), ("bp", "pb", True),
+         ("sp", "ps_ttm", True)],
+        EBS_ROLL_WEEKS, EBS_ROLL_MIN_PERIODS,
+    )
+    ep_by_date, bp_by_date, sp_by_date = (
+        pct_maps["ep"], pct_maps["bp"], pct_maps["sp"]
+    )
+    print(
+        f"[cal_val_ebs_factor] 预加载：ep/bp/sp 60 周百分位截面 "
+        f"{len(ep_by_date)} 期；截面窗口 "
+        f"{trade_date[start_idx]}~{trade_date[end_idx]} "
+        f"共 {end_idx - start_idx + 1} 期"
+    )
+
+    collected: list[pd.DataFrame] = []
+    for cur_idx in range(start_idx, end_idx + 1):
+        td = trade_date[cur_idx]
+        td_str = str(td)
+        val_df = get_daily_basic_by_trade_date(trade_date=td)
+        if val_df is None or val_df.empty:
+            continue
+        val_df = val_df[val_df["ts_code"].isin(stock_info)].copy()
+        if val_df.empty:
+            continue
+        for col in ("pe_ttm", "pb", "ps_ttm"):
+            if col not in val_df.columns:
+                val_df[col] = np.nan
+        codes = val_df["ts_code"].to_numpy()
+        n = len(val_df)
+        val_df["name"] = [stock_info[c][0] for c in codes]
+        val_df["industry"] = [stock_info[c][1] for c in codes]
+        ind = val_df["industry"].to_numpy()
+
+        # ===== R1/R2/R3 的 60 周时序百分位 =====
+        e1 = (_val_pull(ep_by_date, td_str, codes, n) * 2 - 1) * 100.0
+        e2 = (_val_pull(bp_by_date, td_str, codes, n) * 2 - 1) * 100.0
+        e3 = (_val_pull(sp_by_date, td_str, codes, n) * 2 - 1) * 100.0
+
+        # ===== R4/R5/R6 行业中性化后全市场排名 =====
+        pe = pd.to_numeric(val_df["pe_ttm"], errors="coerce")
+        pb_v = pd.to_numeric(val_df["pb"], errors="coerce")
+        ps_v = pd.to_numeric(val_df["ps_ttm"], errors="coerce")
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ep_v = np.where(pe > 0, 1.0 / pe, np.nan)
+            bp_v = np.where(pb_v > 0, 1.0 / pb_v, np.nan)
+            sp_v = np.where(ps_v > 0, 1.0 / ps_v, np.nan)
+        neutral = pd.DataFrame({
+            "industry": ind, "ep": ep_v, "bp": bp_v, "sp": sp_v,
+        })
+        for _col in ("ep", "bp", "sp"):
+            neutral[_col] = (
+                neutral[_col]
+                - neutral.groupby("industry")[_col].transform("median")
+            )
+        e4 = rank_to_score(
+            neutral["ep"], alpha=SCORE_ALPHA
+        ).to_numpy(dtype=float)
+        e5 = rank_to_score(
+            neutral["bp"], alpha=SCORE_ALPHA
+        ).to_numpy(dtype=float)
+        e6 = rank_to_score(
+            neutral["sp"], alpha=SCORE_ALPHA
+        ).to_numpy(dtype=float)
+
+        # ===== 合成 =====
+        g1_df = pd.DataFrame({"a": e1, "b": e2, "c": e3})
+        g2_df = pd.DataFrame({"a": e4, "b": e5, "c": e6})
+        a_max = g1_df.max(axis=1).to_numpy(dtype=float)
+        a_mid = g1_df.median(axis=1).to_numpy(dtype=float)
+        b_max = g2_df.max(axis=1).to_numpy(dtype=float)
+        b_mid = g2_df.median(axis=1).to_numpy(dtype=float)
+        num = np.zeros(n)
+        den = np.zeros(n)
+        for sc, w in ((a_max, 2.0), (a_mid, 1.0),
+                      (b_max, 1.0), (b_mid, 2.0)):
+            valid = np.isfinite(sc)
+            num += np.where(valid, np.nan_to_num(sc, nan=0.0) * w, 0.0)
+            den += np.where(valid, w, 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            val_ebs = np.where(den > 0, num / den, np.nan)
+        val_ebs = np.clip(val_ebs, -100.0, 100.0)
+
+        ebs_int = _val_to_int(val_ebs)
+        if return_df:
+            collected.append(pd.DataFrame({
+                "ts_code": codes,
+                "trade_date": td_str,
+                "industry": val_df["industry"].to_numpy(),
+                "val_ebs": ebs_int,
+                "val_ebs_raw": val_ebs,
+            }))
+            continue
+
+        out_df = pd.DataFrame({
+            "ts_code": codes,
+            "name": val_df["name"].to_numpy(),
+            "industry": val_df["industry"].to_numpy(),
+            "trade_date": td,
+            "val_ebs": ebs_int,
+        })
+        out_df = out_df[out_df["val_ebs"].notna()]
+        if out_df.empty:
+            continue
+        upsert_stock_factor(out_df)
+        print(
+            f"[cal_val_ebs_factor] trade_date={td} "
+            f"写入 val_ebs {len(out_df)} 条"
+        )
+
+    if return_df:
+        cols = ["ts_code", "trade_date", "industry", "val_ebs", "val_ebs_raw"]
+        if not collected:
+            return pd.DataFrame(columns=cols)
+        return pd.concat(collected, ignore_index=True)[cols]
+    return None
 
 
 # ---- 波动率因子参数 ----
-VOL_LOOKBACK_WEEKS = 4   # 取数窗口向前延展周数（覆盖 4 周累计换手率所需的前序窗口）
+VOL_TURNOVER_WEEKS = 12      # 长期日均换手率滚动窗口（turnover_12w）
+VOL_RETURN_WEEKS = 4         # 累计涨跌幅窗口（ret4_cum）
+VOL_LOOKBACK_WEEKS = 12      # 取数窗口向前延展周数（覆盖 12 周滚动换手率与 4 周累计涨跌幅）
+VOL_MIN_WEEK_DAYS = 3        # 周内最少有效交易日数，不足则该周换手率子项置 NaN（停牌降权）
+VOL_SCORE_ALPHA = 0.01       # robust_z_to_score 尾部截断比例
 
 
-def cal_volatility_factor(
+def cal_vol_factor(
     start_date: str | None = None, end_date: str | None = None
 ) -> None:
     """
     波动率因子（自包含流程函数，按周频窗口计算）。
 
-    逐周频截面计算波动率因子并落库到 StockFactor.volility：
+    逐周频截面计算波动率因子并落库到 StockFactor.vol：
       1. 获取全市场「完整」交易日序列（已周频对齐，不裁剪），并在其上定位写入窗口
          [start_idx, end_idx]；窗口序号 _wk 与逐截面循环索引均锚定该完整序列，
          以保证 searchsorted 窗口编号与循环下标严格对齐；
       2. 获取全部股票清单（代码 / 名称 / 行业）；
-      3. 取数窗口向前延展 VOL_LOOKBACK_WEEKS 周（补齐 4 周累计换手率所需的前序窗口），
+      3. 取数窗口向前延展 VOL_LOOKBACK_WEEKS 周（补齐 12 周日均换手率与 4 周累计涨跌幅所需的前序窗口），
          一次区间取数：
          - StockDailyBasic 换手率 turnover_rate_f（日频）；
-         - StockWeekly 周频涨跌幅 pct_chg、成交额 amount；
-      4. 用 searchsorted 预计算每个 (上一截面, 本截面] 窗口的累计换手率（周累计换手率），
-         并基于各窗口累计值滚动 4 窗口求和得到 4 周累计换手率；首个截面因无前序数据跳过；
-      5. 逐截面遍历，将股票横向比较、归一化后加权合成波动率因子：
-         - 周累计换手率 turnover_1w：窗口 (上一截面, 本截面] 内日换手率之和，
-           全市场 robust_z_to_score 反向（低换手高分）；
-         - 4 周累计换手率 turnover_4w：截至本截面向前含当周连续 4 个周窗口的日换手率之和，
-           全市场 robust_z_to_score 反向（低换手高分）；
-         - 周涨跌幅 |pct_chg|：全市场 rank_to_score（alpha=0.1，取绝对值） 反向（低波高分）；
-         - 周成交额 amount：先 log10（<=0 与 NaN 转 NaN）再全市场 robust_z_to_score 正向（高流动性高分）；
-         - 方向：两份换手率、周涨跌幅(绝对值)均 ×(-1) 反向（低波动高分）；
-           周成交额(log10 后) ×(+1) 正向（高成交额高分）；
-         - 权重 turnover_1w:1 / turnover_4w:1 / pct_chg:1 / amount:1（总和4，缺项按有效权重归一），
+         - StockWeekly 周频涨跌幅 pct_chg；
+      4. 用 searchsorted 预计算每个 (上一截面, 本截面] 窗口的**日均换手率**（按实际交易日
+         求 mean，并统计有效交易日数）；补齐「窗口×股票」完整网格，
+         turnover_12w 按股票滚动 12 窗口、turnover_4w 滚动 4 窗口——缺失窗口显式 NaN，
+         避免停牌缺口被 rolling 误当连续周；首个截面因无前序数据跳过；
+      5. 逐截面遍历，将股票横向比较、归一化后加权合成波动率因子（三项等权）：
+         - 12 周日均换手率 turnover_12w：含当周连续 12 个窗口的日均换手率均值，
+           有效交易日数不足 VOL_MIN_WEEK_DAYS 的周置 NaN（停牌降权）；
+           全市场 robust_z_to_score(VOL_SCORE_ALPHA) 反向（低换手高分）；
+         - 4 周日均换手率 turnover_4w：含当周连续 4 个窗口的日均换手率均值，
+           全市场 robust_z_to_score(VOL_SCORE_ALPHA) 反向（低换手高分）；
+         - 4 周累计涨跌幅 |ret4_cum|：按周频 pct_chg 连续 4 周累加（停牌缺口置 NaN），
+           取绝对值后全市场 robust_z_to_score(VOL_SCORE_ALPHA) 反向（低波高分）；
+         - 三项统一使用 robust_z_to_score(VOL_SCORE_ALPHA) 反向；
+         - 权重 turnover_12w:1 / turnover_4w:1 / pct_chg4:1（总和3，缺项按有效权重归一），
            结果向下取整为 int 落库。
     start_date / end_date 限定「写入/输出」窗口（如某周），默认 None 时为全量；
     取数窗口会向前延展 VOL_LOOKBACK_WEEKS 周用于喂历史窗口，延展周仅参与计算、不落库。
@@ -550,13 +831,13 @@ def cal_volatility_factor(
         )
     if start_idx >= len(trade_date) or start_idx > end_idx:
         print(
-            f"[cal_volatility_factor] 窗口内无截面（start={start_date}, "
+            f"[cal_vol_factor] 窗口内无截面（start={start_date}, "
             f"end={end_date}），跳过"
         )
         return
 
-    # 取数窗口向前延展 VOL_LOOKBACK_WEEKS 周：保证写入窗口首个截面的 turnover_1w
-    # （需上一截面）与 turnover_4w（需向前 4 个周窗口）均有前序数据。
+    # 取数窗口向前延展 VOL_LOOKBACK_WEEKS 周：保证写入窗口首个截面的 turnover_12w
+    # （需向前 12 个周窗口）、turnover_4w（4 周）与 ret4_cum（4 周）均有前序数据。
     lookback_idx = max(0, start_idx - VOL_LOOKBACK_WEEKS)
     q_start = trade_date[lookback_idx - 1] if lookback_idx > 0 else trade_date[0]
     q_end = trade_date[end_idx]
@@ -584,27 +865,26 @@ def cal_volatility_factor(
             columns=["ts_code", "trade_date", "turnover_rate_f"]
         )
 
-    # 3.2 周频涨跌幅 / 成交额
+    # 3.2 周频涨跌幅（4 周累计口径由 pct_chg 预计算）
     weekly = get_weekly_by_trade_date(
         start_date=q_start, end_date=q_end,
-        fields=["ts_code", "trade_date", "pct_chg", "amount"],
+        fields=["ts_code", "trade_date", "pct_chg"],
     )
     if weekly is not None and not weekly.empty:
-        for col in ("pct_chg", "amount"):
-            if col not in weekly.columns:
-                weekly[col] = np.nan
+        if "pct_chg" not in weekly.columns:
+            weekly["pct_chg"] = np.nan
         weekly = weekly[weekly["ts_code"].isin(stock_info)].copy()
     else:
         weekly = pd.DataFrame(
-            columns=["ts_code", "trade_date", "pct_chg", "amount"]
+            columns=["ts_code", "trade_date", "pct_chg"]
         )
 
-    # ---- 4. 预计算各 (上一截面, 本截面] 窗口的周换手率 ----
+    # ---- 4. 预计算各 (上一截面, 本截面] 窗口的日均换手率 ----
     # 把每个日频交易日映射到其所属窗口序号 i（满足 td_{i-1} < d <= td_i），
-    # i 从 1 起算（i==0 表示早于首个截面，丢弃）；再按 (窗口序号, ts_code) 求和。
+    # i 从 1 起算（i==0 表示早于首个截面，丢弃）；按实际交易日数求 mean。
     # "YYYYMMDD" 为定长零填充字符串，字典序 == 时间序，可直接用 searchsorted。
-    weekly_turnover_sum: dict[tuple, float] = {}
-    weekly_turnover_sum_4w: dict[tuple, float] = {}
+    turnover_12w_map: dict[tuple, float] = {}
+    turnover_4w_map: dict[tuple, float] = {}
     if not daily_turnover.empty:
         td_arr = np.asarray(trade_date, dtype=object)
         d_dates = daily_turnover["trade_date"].values.astype(object)
@@ -615,35 +895,82 @@ def cal_volatility_factor(
         dt["_wk"] = win_idx
         dt = dt[dt["_wk"] >= 1]  # 丢弃早于首个截面的样本
         if not dt.empty:
-            grp = (
+            # 按 (窗口, 股票) 聚合：日均换手率 + 有效交易日数（count 自动跳过 NaN）
+            agg = (
                 dt.groupby(["_wk", "ts_code"])["turnover_rate_f"]
-                .sum(min_count=1)
+                .agg(turnover_mean="mean", trade_days="count")
+                .reset_index()
             )
-            weekly_turnover_sum = {
-                (int(wk), code): float(val) for (wk, code), val in grp.items()
+            # 补齐「窗口 × 股票」完整网格：缺失窗口的 turnover_mean / trade_days 为 NaN。
+            # 关键：rolling 只在连续存在的行上滑动，不补齐则停牌缺口会被误当连续周。
+            wk_min = max(1, lookback_idx)
+            grid = pd.MultiIndex.from_product(
+                [np.arange(wk_min, end_idx + 1), sorted(stock_info)],
+                names=["_wk", "ts_code"],
+            )
+            g = (
+                agg.set_index(["_wk", "ts_code"])
+                .reindex(grid)
+                .reset_index()
+                .sort_values(["ts_code", "_wk"])
+                .reset_index(drop=True)
+            )
+            # 停牌降权：周内有效交易日不足阈值者置 NaN（合成时按缺项跳过）
+            g.loc[g["trade_days"] < VOL_MIN_WEEK_DAYS, "turnover_mean"] = np.nan
+            # 12 周日均换手率：滚动 12 窗口求均值；窗口内有 NaN 则结果为 NaN
+            g["turnover_12w"] = g.groupby("ts_code")["turnover_mean"].transform(
+                lambda s: s.rolling(
+                    VOL_TURNOVER_WEEKS, min_periods=VOL_TURNOVER_WEEKS
+                ).mean()
+            )
+            # 4 周日均换手率：滚动 4 窗口求均值；窗口内有 NaN 则结果为 NaN
+            g["turnover_4w"] = g.groupby("ts_code")["turnover_mean"].transform(
+                lambda s: s.rolling(4, min_periods=4).mean()
+            )
+            turnover_12w_map = {
+                (int(w), c): float(v)
+                for w, c, v in zip(g["_wk"], g["ts_code"], g["turnover_12w"])
+                if pd.notna(v)
             }
-            # 4 周累计换手率：在每窗口每股票换手率和基础上，按 ts_code 对窗口序号
-            # 做滚动 4 窗口(含当周)求和，得到截至窗口 i 的 (td_{i-4}, td_i] 累计；
-            # min_periods=4 保证真正 4 周口径，历史不足 4 周者留 NaN（合成环节跳过）。
-            tw_df = grp.reset_index(name="turnover").sort_values(["ts_code", "_wk"])
-            tw_df["turnover_4w"] = tw_df.groupby("ts_code")["turnover"].transform(
-                lambda s: s.rolling(4, min_periods=4).sum()
-            )
-            weekly_turnover_sum_4w = {
-                (int(wk), code): float(val)
-                for wk, code, val in zip(
-                    tw_df["_wk"], tw_df["ts_code"], tw_df["turnover_4w"]
-                )
-                if pd.notna(val)
+            turnover_4w_map = {
+                (int(w), c): float(v)
+                for w, c, v in zip(g["_wk"], g["ts_code"], g["turnover_4w"])
+                if pd.notna(v)
             }
 
+    # 按截面日预分组：循环内 O(1) 取值，避免每截面全表扫描
+    weekly_by_date = {str(d): g for d, g in weekly.groupby("trade_date")}
+
+    # ---- 4b. 4 周累计涨跌幅（停牌缺口置 NaN，避免 rolling 误当连续周）----
+    ret4_map: dict[tuple, float] = {}
+    if not weekly.empty:
+        w = weekly[["ts_code", "trade_date", "pct_chg"]].copy()
+        w["pct_chg"] = pd.to_numeric(w["pct_chg"], errors="coerce")
+        w = w.drop_duplicates(subset=["ts_code", "trade_date"], keep="first")
+        w = w.sort_values(["ts_code", "trade_date"])
+        td_index = {d: i for i, d in enumerate(trade_date)}
+        cur_idx = w["trade_date"].map(td_index)
+        prev_idx = w.groupby("ts_code")["trade_date"].shift(1).map(td_index)
+        adjacent = cur_idx.notna() & prev_idx.notna() & (cur_idx == prev_idx + 1)
+        is_first = prev_idx.isna()
+        w["_pct_adj"] = w["pct_chg"].where(adjacent | is_first, np.nan)
+        w["ret4_cum"] = w.groupby("ts_code")["_pct_adj"].transform(
+            lambda s: s.rolling(
+                VOL_RETURN_WEEKS, min_periods=VOL_RETURN_WEEKS
+            ).sum()
+        )
+        ret4_map = {
+            (str(d), c): float(v)
+            for d, c, v in zip(w["trade_date"], w["ts_code"], w["ret4_cum"])
+            if pd.notna(v)
+        }
+
     # ---- 5. 逐截面遍历 ----
-    # 权重（可自行调整）：对应 score_cols 中的权重键
+    # 权重（三项等权）：对应 score_cols 中的权重键
     weights = {
-        "turnover_1w": 1,
+        "turnover_12w": 1,
         "turnover_4w": 1,
-        "pct_chg": 1,
-        "amount": 1,
+        "pct_chg4": 1,
     }
     # 从 lookback_idx 起遍历（喂满滚动窗口），但仅对 i >= start_idx 的截面落库
     for i in range(lookback_idx, end_idx + 1):
@@ -655,9 +982,9 @@ def cal_volatility_factor(
             # 写库守卫：延展周（warm-up）仅用于补齐滚动窗口，不落库
             continue
 
-        # 5.1 当周周频截面（基准样本）
-        wk = weekly[weekly["trade_date"] == td].copy()
-        if wk.empty:
+        # 5.1 当周周频截面（基准样本，预分组 O(1) 取值）
+        wk = weekly_by_date.get(str(td))
+        if wk is None or wk.empty:
             continue
         wk = wk[wk["ts_code"].isin(stock_info)].copy()
         if wk.empty:
@@ -667,60 +994,54 @@ def cal_volatility_factor(
         wk["name"] = wk["ts_code"].map(lambda c: stock_info[c][0])
         wk["industry"] = wk["ts_code"].map(lambda c: stock_info[c][1])
 
-        # 5.3 周累计换手率：左连接本窗口累计值
-        wk["turnover_1w"] = wk["ts_code"].map(
-            lambda c: weekly_turnover_sum.get((i, c), np.nan)
+        # 5.3 12 周日均换手率：左连接滚动 12 窗口均值（含缺口则 NaN）
+        wk["turnover_12w"] = wk["ts_code"].map(
+            lambda c: turnover_12w_map.get((i, c), np.nan)
         )
-        # 5.3b 4 周累计换手率：左连接滚动 4 窗口累计值
+        # 5.3b 4 周日均换手率：左连接滚动 4 窗口均值（含缺口则 NaN）
         wk["turnover_4w"] = wk["ts_code"].map(
-            lambda c: weekly_turnover_sum_4w.get((i, c), np.nan)
+            lambda c: turnover_4w_map.get((i, c), np.nan)
         )
 
-        # 5.4 周涨跌幅取绝对值
-        wk["pct_chg_abs"] = wk["pct_chg"].astype(float).abs()
-
-        # 5.5 周成交额 log10（<=0 / NaN -> NaN）
-        with np.errstate(divide="ignore", invalid="ignore"):
-            amount_log = np.log10(wk["amount"].astype(float))
-        amount_log = amount_log.where(wk["amount"].astype(float) > 0)
-
-        # ---- 5.6 三子因子归一化（含 NaN 还原与方向）----
-        # 方向在此处直接乘 ±1：换手率、涨跌幅(取绝对值)反向（低波动高分，×-1）；
-        #           周成交额(log10 后)正向（高成交额高分，×+1）。
-        # 周累计换手率：全市场（低换手 -> 高分，反向）
-        wk["turnover_1w_score"] = (
-            robust_z_to_score(wk["turnover_1w"], alpha=0.05) * -1
-        )
-        wk["turnover_1w_score"] = wk["turnover_1w_score"].where(
-            wk["turnover_1w"].notna()
+        # 5.4 4 周累计涨跌幅取绝对值（停牌缺口按 NaN 处理）
+        wk["pct_chg4_abs"] = wk["ts_code"].map(
+            lambda c: abs(ret4_map.get((str(td), c), np.nan))
         )
 
-        # 4 周累计换手率：全市场（低换手 -> 高分，反向）
+        # ---- 5.6 三子因子统一归一化（含 NaN 还原与方向）----
+        # 三个子项统一使用 robust_z_to_score(alpha=VOL_SCORE_ALPHA) 后反向
+        # （低换手 / 低波 高分，×-1）。
+        # 12 周日均换手率：全市场（低换手 -> 高分，反向）
+        wk["turnover_12w_score"] = (
+            robust_z_to_score(wk["turnover_12w"], alpha=VOL_SCORE_ALPHA) * -1
+        )
+        wk["turnover_12w_score"] = wk["turnover_12w_score"].where(
+            wk["turnover_12w"].notna()
+        )
+
+        # 4 周日均换手率：全市场（低换手 -> 高分，反向）
         wk["turnover_4w_score"] = (
-            robust_z_to_score(wk["turnover_4w"], alpha=0.05) * -1
+            robust_z_to_score(wk["turnover_4w"], alpha=VOL_SCORE_ALPHA) * -1
         )
         wk["turnover_4w_score"] = wk["turnover_4w_score"].where(
             wk["turnover_4w"].notna()
         )
 
-        # 周涨跌幅：全市场（rank 百分比归一化，alpha=0.05 截断尾部）
-        wk["pct_chg_score"] = rank_to_score(wk["pct_chg_abs"], alpha=0.1) * -1
-        wk["pct_chg_score"] = wk["pct_chg_score"].where(
-            wk["pct_chg_abs"].notna()
+        # 4 周累计涨跌幅绝对值：全市场（低波高分，反向）
+        wk["pct_chg4_score"] = (
+            robust_z_to_score(wk["pct_chg4_abs"], alpha=VOL_SCORE_ALPHA) * -1
         )
-
-        # 周成交额：全市场（log10 后，正向）
-        wk["amount_score"] = robust_z_to_score(amount_log, alpha=0.05)
-        wk["amount_score"] = wk["amount_score"].where(amount_log.notna())
+        wk["pct_chg4_score"] = wk["pct_chg4_score"].where(
+            wk["pct_chg4_abs"].notna()
+        )
 
         # ---- 5.7 等权合成（缺项按有效权重归一）----
         # score_cols：分数列 -> 权重键（与 size / valuation 等因子结构一致）
         # 方向已在 5.6 归一化时乘入，此处仅按权重加权。
         score_cols = {
-            "turnover_1w_score": "turnover_1w",
+            "turnover_12w_score": "turnover_12w",
             "turnover_4w_score": "turnover_4w",
-            "pct_chg_score": "pct_chg",
-            "amount_score": "amount",
+            "pct_chg4_score": "pct_chg4",
         }
         numerator = pd.Series(0.0, index=wk.index)
         denom = pd.Series(0.0, index=wk.index)
@@ -734,102 +1055,91 @@ def cal_volatility_factor(
             vol_raw = np.where(denom > 0, numerator / denom, np.nan)
         wk["vol_raw"] = vol_raw
 
-        # 向下取整为 int（对齐 StockFactor.volility 的 Integer 类型）
+        # 向下取整为 int（对齐 StockFactor.vol 的 Integer 类型）
         wk["vol_int"] = wk["vol_raw"].apply(
             lambda v: int(np.floor(v)) if pd.notna(v) else None
         )
 
-        # ---- 5.8 组装落库 DataFrame（列名 volility，库表既定拼写）----
+        # ---- 5.8 组装落库 DataFrame（列名 vol）----
         out_df = pd.DataFrame(
             {
                 "ts_code": wk["ts_code"],
                 "name": wk["name"],
                 "industry": wk["industry"],
                 "trade_date": td,
-                "volility": wk["vol_int"],
+                "vol": wk["vol_int"],
             }
         )
-        out_df = out_df[out_df["volility"].notna()]
-        # 确保 volility 为 python int（非 numpy int / float），避免 ORM 类型不匹配
-        out_df["volility"] = out_df["volility"].astype(int)
+        out_df = out_df[out_df["vol"].notna()]
+        # 确保 vol 为 python int（非 numpy int / float），避免 ORM 类型不匹配
+        out_df["vol"] = out_df["vol"].astype(int)
 
         if out_df.empty:
             continue
         upsert_stock_factor(out_df)
         print(
-            f"[cal_volatility_factor] trade_date={td} 写入波动率因子 "
+            f"[cal_vol_factor] trade_date={td} 写入波动率因子 "
             f"{len(out_df)} 条"
         )
 
 
-# ---- 反转因子"持续性 OR 穿透"双门控参数 ----
-REV_LOOKBACK_WEEKS = 60  # 取数窗口向前延展周数（覆盖 60 周均线乖离率所需的历史窗口）
-REV_K = 4              # 连续同向周数阈值（K 周封顶 persist=1）
-REV_ACT = 20.0         # 子分激活阈值：|原始分| 超此才计入 streak
-REV_BIAS_FULL = 0.30   # R1 bias% 穿透满分区（相对 MA60 偏离达 30%）
-REV_CCI_FULL = 200.0   # R3 CCI 穿透满分区（|CCI| 达 200）
-REV_MACD_FULL = 0.05   # R2 macd_dea_pct 穿透满分区（|macd_dea_pct| 达 5%）
-REV_PIERCE = 0.25      # R4 BOLL 刺穿比例（沿用既有口径）
+# ---- 反转因子 rvs 取数参数 ----
+REV_LOOKBACK_WEEKS = 60     # 取数窗口向前延展周数（喂 rolling 窗口与 streak 状态）
+REV_VOL_RATIO_WEEKS = 20    # 量能基准：20 周均量
+REV_VOL_RATIO_MIN = 10      # 20 周均量最少有效周
+REV_RET4_WEEKS = 4          # 累计涨跌幅 / 放量观察窗口（周）
+REV_RET4_MIN = 3            # 窗口内最少有效周
+
+# ---- 合成反转因子 rvs 参数 ----
+# 四子项：R1 周K MACD 柱 / R2 周K CCI / R3 4周累计涨跌幅 / R4 量能确认。
+RVS_ALPHA = 0.05             # 四子项统一 robust_z_to_score 尾部截断比例
+RVS_W = (1.0, 1.0, 1.5, 1.0)  # R1 / R2 / R3 / R4 权重（总和 4.5）
+RVS_K = 4                    # streak 连续同向周数阈值（K 周封顶 persist=1）
+RVS_GATE_Q = 0.80            # streak 激活阈值：当日截面各子项 |原始分| 的 80 分位数
+RVS_CCI_CLIP = 200.0         # CCI 双截尾区间：外部实证显示 <-200 与 >+200 均为负超额
+RVS_CCI_FULL = 150.0         # CCI 穿透满分区（|CCI| 达 150）
+RVS_CCI_OVERSOLD = -100.0    # 超卖阈值（"离开超卖"判定）
+RVS_CCI_REBOUND = 20.0       # 离开超卖加分（叠加到 R2 原始分后 clip 到 ±100）
+RVS_MACD_PIERCE_Z = 2.0      # MACD 穿透满分区：|-macd_bar 稳健 z| 达 2 倍
+RVS_RET4_SCALE = 20.0        # R4 累计收益缩放（百分点，|ret4_cum| 达 20 视为满方向）
 
 
-def _smoothstep(t: float) -> float:
-    """平滑阶跃：t∈[0,1] -> [0,1]，两端导数为 0，用于持续性因子平滑过渡。"""
-    t = max(0.0, min(1.0, t))
-    return t * t * (3.0 - 2.0 * t)
+def _rvs_robust_z(x: pd.Series) -> pd.Series:
+    """未截断的稳健 z-score（与 robust_z_to_score 同口径，但不截尾、不映射 ±100）。
 
-
-def _to_float_array(x) -> np.ndarray:
-    """将 Series / ndarray / 标量统一转为 float ndarray，便于向量化门控。"""
-    if isinstance(x, pd.Series):
-        return x.values.astype(float)
-    return np.asarray(x, dtype=float)
-
-
-def cal_reverse_factor(
-    start_date: str | None = None, end_date: str | None = None
-) -> None:
+    仅用于 R1 的穿透门控：|z| 达 RVS_MACD_PIERCE_Z 视为满穿透。
+    ±inf 先置 NaN；MAD 为 0（或整组缺失）时"有值行"返回 0、缺失行保持 NaN。
     """
-    反转因子（自包含流程函数，周频截面计算）。
+    x = x.replace([np.inf, -np.inf], np.nan)
+    med = x.median()
+    mad = (x - med).abs().median()
+    if mad == 0 or pd.isna(mad):
+        return pd.Series(0.0, index=x.index).where(x.notna())
+    return (x - med) / (1.4826 * mad)
 
-    逐周频截面计算反转（均值回归）因子并落库到 StockFactor.reverse：
-      1. 获取全市场周频截面序列（get_all_date，已周频对齐）并按起止日期过滤；
-      2. 获取全部股票清单（代码 / 名称 / 行业）；
-      3. 循环外一次性区间取数：
-         - StockWeeklyIndicator 技术指标：ma5 / ma60 / dif / dea / macd_bar /
-           cci / boll_upper / boll_mid / boll_lower；
-         - StockWeekly 后复权收盘价 close（乖离率、BOLL %B 及 R2 的 macd_dea_pct 需要）；
-      4. 对 indicator 全区间按 ts_code 取紧邻前一周 macd_dea / macd_dea_pct（环比，
-         仅紧邻前一周有效，避免停牌/断周伪信号；macd_dea_pct = macd_dea/close）；
-      5. 逐截面遍历，计算四个反转子分（方向统一：超卖 / 下跌偏离 -> 高分），
-         并对每个子分施加"持续性 OR 穿透"双门控（gate = max(persist, pierce)）：
-         - R1 60周均线乖离率：bias=(close-ma60)/ma60，robust_z_to_score(-bias)；
-           穿透：|bias| 达 REV_BIAS_FULL(30%) 拿满；
-         - R2 MACD（口径）：用 macd_dea_pct = macd_dea/close 替代 macd_bar，
-           保留 0.8 水平 + 0.2 收敛/金叉混合；
-           穿透：|macd_dea_pct| 达 REV_MACD_FULL(5%) 拿满；
-         - R3 CCI（新口径）：截取 [-150,150] 后线性映射到 [-100,100]；
-           穿透：|CCI| 达 REV_CCI_FULL(200) 拿满；
-         - R4 BOLL（新口径）：贴下轨/上轨仅得 ±80，须大幅刺穿带宽才 ±100（整体居中 [-100,100]），
-           沿用 PIERCE 刺穿口径（贴轨±80、刺穿达 PIERCE 封顶 ±100）；
-         - 持续性 persist：各子分"同向且 |原始分|>激活阈值"的连胜周数 streak，
-           经 smoothstep(streak/REV_K) 平滑，REV_K=4 周封顶；
-         - 单周温和偏离被 gate 压低（不再单周满分）；单周巨幅刺穿或连续 REV_K 周同向 -> 满分；
-      6. 四子分等权(1:1:1:1)合成（门控后），缺项按有效权重归一，向下取整为 int 落库；
-         落库仅对 [start_date, end_date] 内截面执行，其余周(含回溯种子周)仅用于喂 streak。
-    start_date / end_date 限定计算范围（如某周），默认 None 时为全量。
+
+def _rvs_prepare(start_date, end_date):
+    """反转因子共用取数：交易日 / 股票清单 / 区间行情 / 派生字段预计算。
+
+    一次性加载并预计算：
+      - 周频技术指标 macd_bar / cci（供 R1 / R2 直接打分）；
+      - 周频行情 close / pct_chg / vol；
+      - cci_prev：上期 CCI（仅相邻周有效，供 R2 的"离开超卖"判定）；
+      - ret4_cum：连续 4 周累计涨跌幅（停牌缺口置 NaN）；
+      - vol_ratio：当周成交量 / 前 20 周均量（shift(1) 避免自入基准）；
+      - vol_up_4w_count：连续 4 周中 vol_ratio > 1 的周数。
+
+    返回 (trade_date, stock_info, start_idx, end_idx, ind)。
+    取数向前扩 REV_LOOKBACK_WEEKS 周，用于 streak 种子与滚动窗口。
     """
-    # ---- 1. 交易日序列（升序，已周频对齐）----
     trade_date = get_all_date()
     if trade_date is not None and (
         len(trade_date) < 2 or trade_date != sorted(trade_date)
     ):
         trade_date = sorted(trade_date)
-    # 保留完整截面序列用于跨周 streak 种子；起止范围仅用于取数边界与写库守卫，
-    # 不再在此裁剪遍历序列（写库守卫在循环内处理）。
     if not trade_date:
-        return
+        return [], {}, 0, -1, pd.DataFrame()
 
-    # 计算起止索引（用于取数边界与写库守卫）
     start_idx = 0
     end_idx = len(trade_date) - 1
     if start_date is not None:
@@ -843,230 +1153,309 @@ def cal_reverse_factor(
             default=len(trade_date) - 1,
         )
 
-    # ---- 2. 股票清单：ts_code -> (name, industry) ----
     stocks = get_all_stocks()
     stock_info = {
         s.ts_code: (s.name, s.industry if s.industry else "未知")
         for s in stocks
     }
 
-    # ---- 3. 循环外一次性区间取底数 ----
-    # 取数边界：q_start 向前扩 REV_LOOKBACK_WEEKS 周，既正确初始化 streak（避免中途起算把
-    # 长期超卖误判为第1周），又覆盖 60 周均线乖离率所需的历史窗口；
-    # q_end 取至 end_date 对应截面（end_date 为 None 时取全段）。
     lookback_start = max(0, start_idx - REV_LOOKBACK_WEEKS)
     q_start = trade_date[lookback_start]
     q_end = trade_date[end_idx]
 
-    # 3.1 周频技术指标
+    # ---- 1) 周频技术指标（仅保留 rvs 使用的 MACD 柱 / CCI）----
     ind = get_weekly_indicator_by_trade_date(
         start_date=q_start, end_date=q_end,
-        fields=["ts_code", "trade_date", "ma5", "ma60", "dif", "dea",
-                "macd_bar", "cci", "boll_upper", "boll_mid", "boll_lower"],
+        fields=["ts_code", "trade_date", "macd_bar", "cci"],
     )
+    ind_cols = ["ts_code", "trade_date", "macd_bar", "cci"]
     if ind is not None and not ind.empty:
-        for col in ("ma5", "ma60", "dif", "dea", "macd_bar", "cci",
-                    "boll_upper", "boll_mid", "boll_lower"):
+        for col in ind_cols[2:]:
             if col not in ind.columns:
                 ind[col] = np.nan
         ind = ind[ind["ts_code"].isin(stock_info)].copy()
     else:
-        ind = pd.DataFrame(columns=["ts_code", "trade_date", "ma5", "ma60",
-                                    "dif", "dea", "macd_bar", "cci",
-                                    "boll_upper", "boll_mid", "boll_lower"])
+        ind = pd.DataFrame(columns=ind_cols)
 
-    # 3.2 周频收盘价（后复权，乖离率与 BOLL %B 需要）
+    # ---- 2) 周频行情（close / pct_chg / vol）----
     wk = get_weekly_by_trade_date(
         start_date=q_start, end_date=q_end,
-        fields=["ts_code", "trade_date", "close"],
+        fields=["ts_code", "trade_date", "close", "pct_chg", "vol"],
     )
     if wk is not None and not wk.empty:
-        if "close" not in wk.columns:
-            wk["close"] = np.nan
+        for col in ("close", "pct_chg", "vol"):
+            if col not in wk.columns:
+                wk[col] = np.nan
         wk = wk[wk["ts_code"].isin(stock_info)].copy()
     else:
-        wk = pd.DataFrame(columns=["ts_code", "trade_date", "close"])
-    # 合并 close 进 ind：指标层计算 macd_dea_pct 及其环比需要（避免循环内重复合并）
+        wk = pd.DataFrame(columns=["ts_code", "trade_date", "close",
+                                   "pct_chg", "vol"])
     if not ind.empty and not wk.empty:
         ind = ind.merge(
-            wk[["ts_code", "trade_date", "close"]],
+            wk[["ts_code", "trade_date", "close", "pct_chg", "vol"]],
             on=["ts_code", "trade_date"], how="left",
         )
+    else:
+        for col in ("close", "pct_chg", "vol"):
+            if col not in ind.columns:
+                ind[col] = np.nan
 
-    # ---- 4. MACD 环比（收敛/金叉确认项用）：按 ts_code 取紧邻前一周 macd_dea ----
-    # 仅当上一 trade_date 严格等于全局序列中紧邻前一周时才有效，否则 diff=NaN，
-    # 避免停牌/断周造成的伪信号。
+    # ---- 3) 邻接性检查 + 派生字段预计算 ----
     if not ind.empty:
-        ind = ind.sort_values(["ts_code", "trade_date"])
-        prev_date = ind.groupby("ts_code")["trade_date"].shift(1)
-        # R2 口径：macd_dea_pct = macd_dea / close（按周频标准化，消除大市值量纲）
-        with np.errstate(divide="ignore", invalid="ignore"):
-            ind["macd_dea_pct"] = ind["dea"] / ind["close"].where(ind["close"] > 0)
-        prev_dea_pct = ind.groupby("ts_code")["macd_dea_pct"].shift(1)
+        ind = ind.sort_values(["ts_code", "trade_date"]).reset_index(drop=True)
         td_index = {d: i for i, d in enumerate(trade_date)}
         cur_idx = ind["trade_date"].map(td_index)
+        prev_date = ind.groupby("ts_code")["trade_date"].shift(1)
         prev_idx = prev_date.map(td_index)
-        adjacent = (
-            cur_idx.notna() & prev_idx.notna() & (cur_idx == prev_idx + 1)
-        )
-        ind["macd_dea_pct_prev"] = np.where(adjacent, prev_dea_pct, np.nan)
-    else:
-        ind["macd_dea_pct"] = np.nan
-        ind["macd_dea_pct_prev"] = np.nan
+        adjacent = cur_idx.notna() & prev_idx.notna() & (cur_idx == prev_idx + 1)
+        is_first = prev_idx.isna()
 
-    # ---- 5. 逐截面遍历 ----
-    # 跨周持续性状态（键 ts_code -> {子分项: 连胜计数 / 最近有效符号}），供 streak 门控使用
+        # CCI 上期值（仅相邻周有效）：供 R2 的"离开超卖"判定
+        prev_cci = ind.groupby("ts_code")["cci"].shift(1)
+        ind["cci_prev"] = prev_cci.where(adjacent)
+
+        # 4 周累计涨跌幅：停牌缺口置 NaN，避免 rolling 误当连续周
+        ind["_pct_adj"] = ind["pct_chg"].where(adjacent | is_first, np.nan)
+        ind["ret4_cum"] = ind.groupby("ts_code")["_pct_adj"].transform(
+            lambda s: s.rolling(REV_RET4_WEEKS, min_periods=REV_RET4_MIN).sum()
+        )
+
+        # 当周量能比：vol / 前 20 周均量
+        vol_ma = ind.groupby("ts_code")["vol"].transform(
+            lambda s: s.rolling(REV_VOL_RATIO_WEEKS,
+                                min_periods=REV_VOL_RATIO_MIN).mean().shift(1)
+        )
+        ind["vol_ratio"] = ind["vol"] / vol_ma.where(vol_ma > 0)
+
+        # 连续 4 周中放量（vol_ratio > 1）的周数
+        ind["_vol_up"] = pd.Series(
+            np.where(ind["vol_ratio"].notna(),
+                     (ind["vol_ratio"] > 1.0).astype(float), np.nan),
+            index=ind.index,
+        ).where(adjacent | is_first, np.nan)
+        ind["vol_up_4w_count"] = ind.groupby("ts_code")["_vol_up"].transform(
+            lambda s: s.rolling(REV_RET4_WEEKS, min_periods=REV_RET4_MIN).sum()
+        )
+        ind.drop(columns=["_pct_adj", "_vol_up"], inplace=True)
+    else:
+        for col in ("cci_prev", "ret4_cum", "vol_ratio",
+                    "vol_up_4w_count"):
+            ind[col] = np.nan
+
+    print(
+        f"[_rvs_prepare] 截面 {len(trade_date)} 期，股票 {len(stock_info)} 只，"
+        f"周频记录 {len(ind)} 条"
+    )
+    return trade_date, stock_info, start_idx, end_idx, ind
+
+
+def _rvs_upsert(sub, td, factor_col, func_name, score, stock_info):
+    """反转因子共用落库：构造输出 DataFrame、取整、幂等写入并打印日志。"""
+    s = pd.Series(np.asarray(score, dtype=float), index=sub.index).clip(-100, 100)
+    codes = sub["ts_code"].values
+    out_df = pd.DataFrame({
+        "ts_code": codes,
+        "name": [stock_info[c][0] for c in codes],
+        "industry": [stock_info[c][1] for c in codes],
+        "trade_date": td,
+        factor_col: [int(round(v)) if pd.notna(v) else None for v in s],
+    })
+    out_df = out_df[out_df[factor_col].notna()]
+    if out_df.empty:
+        return
+    out_df[factor_col] = out_df[factor_col].astype(int)
+    upsert_stock_factor(out_df)
+    print(
+        f"[{func_name}] trade_date={td} 写入 {factor_col} 因子 {len(out_df)} 条"
+    )
+
+
+def _rvs_dual_gate(raw, pierce, codes, key, streak_state, streak_sign):
+    """合成反转因子的"持续性 OR 穿透"双门控，返回门控后分数。
+
+    参数：
+      raw: 子项原始分（已归一化到 [-100,100]，方向已乘入）；
+      pierce: 穿透门控强度 [0,1]，由调用方按子项口径给出；
+      codes: 当截面的 ts_code 数组（与 raw 对齐）；
+      key: streak 状态字典的子项键（"macd" / "cci"）；
+      streak_state / streak_sign: 调用方持有的跨截面状态字典。
+
+    规则：
+      - 持续性：激活阈值取**当日截面该子项 |原始分| 的 RVS_GATE_Q 分位数**
+        （各子项各自计算，避免统一绝对阈值对不同量纲子项不等价）；
+        判断用 |原始分| >= thr **含边界**：因为 robust_z_to_score 会把尾部
+        clip 到 ±100，分位数常恰好落在 100 上，若用严格大于会导致几乎无人激活、
+        持续性门控整体失效。thr <= 0（截面全为 0）时不激活，避免全市场误触发；
+        符号与前次相同则 st+1，否则重置为 1；未激活则 st=0；
+        t = min(st / RVS_K, 1)，persist = t²(3−2t)；
+      - 穿透：pierce ∈ [0,1]，NaN/±inf 按 0 处理；
+      - gate = max(persist, pierce)，门控后分数 = raw × gate（保留符号与 NaN）。
+
+    streak 状态由调用方从取数窗口首个截面起逐截面维护；因 RVS_K=4 且
+    预热窗口 REV_LOOKBACK_WEEKS=60 远超 4 周，增量重算与全量重算在落库
+    窗口内的状态必然收敛一致。
+    """
+    raw = np.asarray(raw, dtype=float)
+    valid_abs = np.abs(raw[np.isfinite(raw)])
+    thr = float(np.quantile(valid_abs, RVS_GATE_Q)) if valid_abs.size else np.nan
+    p = np.zeros(len(raw), dtype=float)
+    for j, code in enumerate(codes):
+        val = raw[j]
+        st = streak_state.setdefault(code, {}).get(key, 0)
+        sign_state = streak_sign.setdefault(code, {})
+        if pd.notna(val) and np.isfinite(thr) and thr > 0:
+            if abs(val) >= thr:
+                prev = sign_state.get(key, 0)
+                if prev != 0 and np.sign(val) == prev:
+                    st = st + 1 if st > 0 else 1
+                else:
+                    st = 1
+                sign_state[key] = int(np.sign(val))
+            else:
+                st = 0
+                sign_state[key] = 0
+        streak_state[code][key] = st
+        t = max(0.0, min(st / RVS_K, 1.0))
+        p[j] = t * t * (3.0 - 2.0 * t)
+    pierce = np.nan_to_num(
+        np.asarray(pierce, dtype=float), nan=0.0, posinf=1.0, neginf=0.0
+    )
+    gate = np.maximum(p, np.clip(pierce, 0.0, 1.0))
+    return raw * gate
+
+
+def cal_rvs_factor(
+    start_date: str | None = None, end_date: str | None = None
+) -> None:
+    """合成反转因子 rvs。
+
+    子项（统一方向：高分 = 超卖 / 动量衰竭，未来收益更高）：
+
+      R1 周K MACD 反转：
+        原始值 = 周K macd_bar（2×(DIF−DEA)，取数已有，无需 ATR 等新字段）；
+        归一化 = robust_z_to_score(-macd_bar, alpha=RVS_ALPHA)；柱值越负分越高；
+        穿透   = clip(|-macd_bar 的未截断稳健 z| / RVS_MACD_PIERCE_Z, 0, 1)；
+        加双门控。
+      R2 周K CCI 反转：
+        原始值 = cci.clip(-RVS_CCI_CLIP, RVS_CCI_CLIP)（双截尾，避免 <-200 负超额区）；
+        归一化 = robust_z_to_score(-cci_clip, alpha=RVS_ALPHA)；超卖分高；
+        离开超卖加分：cci_prev < RVS_CCI_OVERSOLD 且当期 cci >= 该阈值时
+                      +RVS_CCI_REBOUND，随后 clip 回 [-100,100]；
+        穿透   = clip(|cci_clip| / RVS_CCI_FULL, 0, 1)；加双门控。
+      R3 4 周累计涨跌幅：
+        归一化 = robust_z_to_score(-ret4_cum, alpha=RVS_ALPHA)；跌幅越大分越高；
+        无门控（本身已是连续、直接的反转信号）。
+      R4 量能确认（连续值）：
+        vol_down_strength = (vol_up_4w_count / REV_RET4_WEEKS)
+                            × clip(-ret4_cum / RVS_RET4_SCALE, -1, 1)；
+        归一化 = robust_z_to_score(vol_down_strength, alpha=RVS_ALPHA)；
+        放量下跌分高、放量上涨分低；无门控。
+
+    门控规则：仅 R1/R2 施加"持续性 OR 穿透"双门控（见 _rvs_dual_gate）；
+    R3/R4 不加门控。持续性激活阈值按各子项当日截面 |原始分| 的
+    RVS_GATE_Q 分位数动态计算。
+
+    归一化方式：四子项统一 robust_z_to_score(alpha=RVS_ALPHA=0.05)，
+    原始值 ±inf 先置 NaN；MAD 为 0 / 整组缺失时"有值行"记 0、缺失行保持 NaN。
+
+    合成：权重 RVS_W=(1, 1, 1.5, 1)（总和 4.5），缺项按有效权重归一，
+    结果 clip 到 [-100,100] 后 round 取整写入 StockFactor.rvs。
+
+    start_date / end_date 限定落库窗口；取数窗口向前延展
+    REV_LOOKBACK_WEEKS 周用于喂 rolling 窗口与 streak 状态，延展周不落库。
+    """
+    trade_date, stock_info, start_idx, end_idx, ind = _rvs_prepare(
+        start_date, end_date
+    )
+    if not trade_date:
+        return
+
     streak_state: dict = {}
     streak_sign: dict = {}
+    by_date = ({str(d): g for d, g in ind.groupby("trade_date")}
+               if not ind.empty else {})
+
     for td in trade_date:
-        sub = ind[ind["trade_date"] == td].copy()
-        if sub.empty:
+        sub = by_date.get(str(td))
+        if sub is None or sub.empty:
             continue
-        # close 已在 3.2 节合并进 ind，此处无需再合并 wk
-        sub["name"] = sub["ts_code"].map(lambda c: stock_info[c][0])
-        sub["industry"] = sub["ts_code"].map(lambda c: stock_info[c][1])
-
-        close = sub["close"].astype(float)
-        ma60 = sub["ma60"].astype(float)
-        macd_dea_pct = sub["macd_dea_pct"].astype(float)
-        macd_dea_pct_prev = sub["macd_dea_pct_prev"].astype(float)
-        cci = sub["cci"].astype(float)
-        boll_upper = sub["boll_upper"].astype(float)
-        boll_lower = sub["boll_lower"].astype(float)
-
-        # ---- 5.1 四子分（方向统一：超卖 / 下跌偏离 -> 高分）----
-        # R1 60周均线乖离率
-        with np.errstate(divide="ignore", invalid="ignore"):
-            bias = (close - ma60) / ma60.where(ma60 > 0)
-        r1 = robust_z_to_score(-bias, alpha=0.05)
-
-        # R2 MACD（口径：用 macd_dea_pct = macd_dea/close 替代 macd_bar，
-        # 保留 0.8 水平 + 0.2 收敛/金叉混合结构）
-        r2_level = robust_z_to_score(-macd_dea_pct, alpha=0.05)        # 纯水平：深度水下→+100、深度水上→-100
-        r2_conv = robust_z_to_score(
-            -macd_dea_pct + 2.0 * (macd_dea_pct - macd_dea_pct_prev), alpha=0.05)  # 收敛/金叉项
-        r2 = 0.8 * r2_level + 0.2 * r2_conv
-
-        # R3 CCI 超卖（新口径：截取 [-150,150] 后线性映射到 [-100,100]，弃用 tanh）
-        r3 = -100.0 * np.clip(cci, -150.0, 150.0) / 150.0             # 低 CCI 超卖→+100、高 CCI 超买→-100
-
-        # R4 BOLL（新口径：贴下轨/上轨仅 ±80，须大幅刺穿带宽才 ±100，整体居中 [-100,100]）
-        #   pctB=(close-boll_lower)/(boll_upper-boll_lower)：0=下轨、0.5=中轨、1=上轨
-        #   带内线性：pctB=0→+80、0.5→0、1→-80；
-        #   带外延伸：刺穿达 PIERCE 比例(占带宽)才封顶 ±100（“大比例刺穿”才满分）
-        PIERCE = REV_PIERCE  # 刺穿比例阈值(占带宽)：0.25=刺穿约 1 个标准差(下轨下方 σ)才拿满 ±100
-        with np.errstate(divide="ignore", invalid="ignore"):
-            band = boll_upper - boll_lower
-            pctB = (close - boll_lower) / band.where(band > 0)
-        r4 = 80.0 - 160.0 * pctB                                   # 带内：下轨+80、中轨0、上轨-80
-        r4 = np.where(
-            pctB < 0.0,
-            np.minimum(80.0 + (20.0 / PIERCE) * (-pctB), 100.0),    # 破下轨：越深越趋近 +100
-            np.where(
-                pctB > 1.0,
-                np.maximum(-80.0 - (20.0 / PIERCE) * (pctB - 1.0), -100.0),  # 破上轨：越深越趋近 -100
-                r4,
-            ),
-        )
-
-        # ---- 5.1b 穿透因子（自然尺度，各指标独立）----
-        # R1 bias%：相对 MA60 的偏离幅度
-        with np.errstate(divide="ignore", invalid="ignore"):
-            bias_abs = np.abs((close - ma60) / ma60.where(ma60 > 0))
-        pierce_r1 = _to_float_array(np.clip(bias_abs / REV_BIAS_FULL, 0.0, 1.0))
-        # R2 macd_dea_pct 幅度
-        pierce_r2 = _to_float_array(np.clip(np.abs(macd_dea_pct) / REV_MACD_FULL, 0.0, 1.0))
-        # R3 CCI 幅度
-        pierce_r3 = _to_float_array(np.clip(np.abs(cci) / REV_CCI_FULL, 0.0, 1.0))
-        # R4 承接现有 PIERCE 刺穿部分：|r4| 超出 ±80 的部分线性到 1
-        pierce_r4 = _to_float_array(np.clip((np.abs(r4) - 80.0) / 20.0, 0.0, 1.0))
-
-        # ---- 5.1c 持续性因子（跨周 streak -> persist）----
-        # 各子分方向已在 r1..r4（超卖/下跌偏离 -> 正、超买 -> 负）；
-        # streak 按"同号且 |raw| 超激活阈值"计连胜，翻转/跌破重置，NaN 不增不减。
-        raw_map = {"bias60": r1, "macd": r2, "cci": r3, "boll": r4}
-        persist_arr = {}
+        sub = sub.copy()
         codes = sub["ts_code"].values
-        for key, raw in raw_map.items():
-            arr = _to_float_array(raw)
-            p = np.zeros(len(sub), dtype=float)
-            for j, code in enumerate(codes):
-                val = arr[j]
-                st = streak_state.setdefault(code, {}).get(key, 0)
-                sign_state = streak_sign.setdefault(code, {})
-                if pd.notna(val):
-                    if abs(val) > REV_ACT:
-                        prev = sign_state.get(key, 0)
-                        if prev != 0 and np.sign(val) == prev:
-                            st = st + 1 if st > 0 else 1
-                        else:
-                            st = 1
-                        sign_state[key] = int(np.sign(val))
-                    else:
-                        st = 0
-                        sign_state[key] = 0
-                # NaN：保持 st / sign 不变（不增不减）
-                streak_state[code][key] = st
-                p[j] = _smoothstep(min(st / REV_K, 1.0))
-            persist_arr[key] = p
 
-        # ---- 5.1d 门控：gate = max(持续性, 穿透)，压低单周温和信号 ----
-        gated = {}
-        for key, raw, pierce in (
-            ("bias60", r1, pierce_r1),
-            ("macd", r2, pierce_r2),
-            ("cci", r3, pierce_r3),
-            ("boll", r4, pierce_r4),
-        ):
-            arr = _to_float_array(raw)
-            gate = np.maximum(persist_arr[key], pierce)
-            gated[key] = np.sign(arr) * np.abs(arr) * gate
-        r1, r2, r3, r4 = (gated["bias60"], gated["macd"], gated["cci"], gated["boll"])
+        macd_bar = pd.to_numeric(sub["macd_bar"], errors="coerce")
+        cci = pd.to_numeric(
+            sub["cci"], errors="coerce"
+        ).clip(-RVS_CCI_CLIP, RVS_CCI_CLIP)
+        cci_prev = pd.to_numeric(sub["cci_prev"], errors="coerce")
+        ret4_cum = pd.to_numeric(sub["ret4_cum"], errors="coerce")
+        vol_up_cnt = pd.to_numeric(sub["vol_up_4w_count"], errors="coerce")
 
-        # ---- 5.2 等权合成（缺项按有效权重归一）----
-        scores = {"bias60": r1, "macd": r2, "cci": r3, "boll": r4}
-        weights = {"bias60": 1, "macd": 1, "cci": 1, "boll": 1}
-        numerator = pd.Series(0.0, index=sub.index)
-        denom = pd.Series(0.0, index=sub.index)
-        for base, sc in scores.items():
-            w = weights[base]
-            valid = pd.notna(sc)
-            numerator = numerator + np.where(valid, sc * w, 0.0)
-            denom = denom + np.where(valid, w, 0.0)
-
-        with np.errstate(divide="ignore", invalid="ignore"):
-            reverse_raw = np.where(denom > 0, numerator / denom, np.nan)
-        sub["reverse"] = np.clip(reverse_raw, -100, 100)          # 防御性边界，保证 [-100,100]
-
-        # 对称取整为 int（对齐 StockFactor.reverse 的 Integer 类型）
-        sub["reverse_int"] = sub["reverse"].apply(
-            lambda v: int(round(v)) if pd.notna(v) else None
+        # ---- R1 周K MACD 反转（归一化 + 穿透 + 双门控）----
+        neg_macd = -macd_bar
+        raw_r1 = np.asarray(
+            robust_z_to_score(neg_macd, alpha=RVS_ALPHA), dtype=float
+        )
+        z_macd = np.asarray(_rvs_robust_z(neg_macd), dtype=float)
+        pierce_r1 = np.clip(np.abs(z_macd) / RVS_MACD_PIERCE_Z, 0.0, 1.0)
+        s1 = _rvs_dual_gate(
+            raw_r1, pierce_r1, codes, "macd", streak_state, streak_sign
         )
 
-        # 写库守卫：回溯种子周(<start_date)与超出 end_date 的周仅喂 streak，不落库
+        # ---- R2 周K CCI 反转（截尾 + 归一化 + 离开超卖加分 + 双门控）----
+        raw_r2 = np.asarray(
+            robust_z_to_score(-cci, alpha=RVS_ALPHA), dtype=float
+        )
+        rebound = (
+            (cci_prev < RVS_CCI_OVERSOLD) & (cci >= RVS_CCI_OVERSOLD)
+        ).to_numpy()
+        raw_r2 = np.clip(
+            np.where(
+                rebound,
+                np.nan_to_num(raw_r2, nan=0.0) + RVS_CCI_REBOUND,
+                raw_r2,
+            ),
+            -100.0, 100.0,
+        )
+        pierce_r2 = np.clip(
+            np.abs(cci.to_numpy(dtype=float)) / RVS_CCI_FULL, 0.0, 1.0
+        )
+        s2 = _rvs_dual_gate(
+            raw_r2, pierce_r2, codes, "cci", streak_state, streak_sign
+        )
+
+        # ---- R3 4 周累计涨跌幅（无门控）----
+        s3 = np.asarray(
+            robust_z_to_score(-ret4_cum, alpha=RVS_ALPHA), dtype=float
+        )
+
+        # ---- R4 量能确认（连续化，无门控）----
+        ret4_arr = ret4_cum.to_numpy(dtype=float)
+        direction = np.clip(-ret4_arr / RVS_RET4_SCALE, -1.0, 1.0)
+        vol_down_strength = pd.Series(
+            (vol_up_cnt.to_numpy(dtype=float) / REV_RET4_WEEKS) * direction,
+            index=sub.index,
+        )
+        s4 = np.asarray(
+            robust_z_to_score(vol_down_strength, alpha=RVS_ALPHA), dtype=float
+        )
+
+        # ---- 合成：按权重加权，缺项按有效权重归一 ----
+        numerator = np.zeros(len(sub), dtype=float)
+        denom = np.zeros(len(sub), dtype=float)
+        for sc, w in zip((s1, s2, s3, s4), RVS_W):
+            a = np.asarray(sc, dtype=float)
+            valid = np.isfinite(a)
+            numerator += np.where(valid, a * w, 0.0)
+            denom += np.where(valid, w, 0.0)
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            score = np.where(denom > 0, numerator / denom, np.nan)
+
         if (start_date is not None and td < start_date) or (
             end_date is not None and td > end_date
         ):
             continue
-
-        # ---- 5.3 组装落库 DataFrame ----
-        out_df = pd.DataFrame(
-            {
-                "ts_code": sub["ts_code"],
-                "name": sub["name"],
-                "industry": sub["industry"],
-                "trade_date": td,
-                "reverse": sub["reverse_int"],
-            }
-        )
-        out_df = out_df[out_df["reverse"].notna()]
-        if out_df.empty:
-            continue
-        out_df["reverse"] = out_df["reverse"].astype(int)
-        upsert_stock_factor(out_df)
-        print(
-            f"[cal_reverse_factor] trade_date={td} 写入反转因子 {len(out_df)} 条"
-        )
+        _rvs_upsert(sub, td, "rvs", "cal_rvs_factor", score, stock_info)
 
 
 
@@ -1074,44 +1463,36 @@ def cal_reverse_factor(
 # ---- 盈利因子：金融行业识别关键字（R2 毛利率 -> 净利率替代）----
 PROFIT_FINANCE_KEYWORDS = ("银行", "证券", "保险", "多元金融", "金融", "信托", "期货")
 
+# ---- 盈利因子（pft_roe / pft_margin）参数 ----
+PFT_FINA_FIELDS = [
+    "ts_code", "ann_date", "end_date",
+    "roe_yearly", "netprofit_margin", "ap_to_ar",
+    "salescash_to_or", "opincome_of_ebt",
+    "q_gsprofit_margin", "grossprofit_margin",
+    "rdexp_ratio", "rd_exp", "total_revenue", "tr_yoy",
+]
+PFT_ROE_PERIODS = 12        # pft_roe 近 12 期报表（约 3 年）
+PFT_MARGIN_PERIODS = 4      # pft_margin 近 4 期报表（约 1 年）
+PFT_HISTORY_YEARS = 3       # 取数窗口向前延展年数，覆盖 12 期 + 同比上期
+PFT_ROE_CLIP = 20.0         # R1 roe_yearly 截断区间 [-20, 20]
+PFT_ROE_FULL_LO = 20.0      # [20, 40] 满分
+PFT_ROE_FULL_HI = 40.0
+PFT_ROE_PENALTY = 0.5       # >40 每多 1 分倒扣 0.5 分
+PFT_ALPHA = 0.05            # robust_z / rank_to_score 统一尾部截断比例
 
-def cal_profit_factor(
-    start_date: str | None = None, end_date: str | None = None
-) -> None:
-    """
-    盈利因子（自包含流程函数，逐交易日计算）。
 
-    逐交易日截面计算盈利因子并落库到 StockFactor.profit（六子项权重 2:1:1:1:1:1）：
-      1. 获取全部交易日序列并升序排序，按起止日期过滤；
-      2. 获取全部股票清单（代码 / 名称 / 行业）；
-      3. 遍历每个交易日的截面：
-         - StockFinaIndicator 取财务底数：ann_date 窗口 [td 前一年, td]，
-           保留全部报告期（0331/0630/0930/1231），按 ts_code 取 end_date 最大一期
-           （不再剔除季报；仍剔除报告期早于上市日 list_date 的上市前财报）；
-        - 额外剔除报告期 end_date 早于个股上市日期 list_date 的财务行，且
-          list_date 缺失的股票其报表一并剔除（无上市日即视为未正式上市，
-          不进入截面）；
-        - 取数字段：roe_yearly / roe / grossprofit_margin / netprofit_margin /
-          ap_to_ar；
-      4. 六子项归一化（方向统一：越大越好，不翻转）：
-        - R1 roe_yearly：线性映射 [-25,25] -> [-100,100]（clip(4*x)），权重 1；
-        - R2 roe：全市场 robust_z_to_score(alpha=0.05)，权重 1；
-        - R3 行业内毛利率 grossprofit_margin：行业内分组比（groupby industry）
-          rank_to_score(alpha=0.01)，权重 1；银保证等金融行业改用净利率
-          netprofit_margin 替代毛利率；
-        - R4 净利率 netprofit_margin：行业内分组比 rank_to_score
-          (alpha=0.05)，权重 0.5；
-        - R5 行业内经营杠杆强度 ap_to_ar：行业内分组比 rank_to_score
-          (alpha=0.05)，权重 0.5；银保证等金融行业该子项默认输出 0；
-        - R6 总资产 total_assets：取自 StockBalancesheet（资产负债表），
-          先全截面 log10 平移（log10(total_assets - total_assets.min() + 1)）消除量纲，
-          再行业内 robust_z_to_score(alpha=0.05)，权重 1（奖励规模优势）；
-      5. 加权合成 profit = 1*roe_yearly + 1*roe + 1*margin + 0.5*netprofit_margin
-        + 0.5*ap_to_ar + 1*total_assets（权重和 5，缺项按有效权重归一），
-        结果向下取整为 int 落库。
-    start_date / end_date 限定计算范围（如某段），默认 None 时为全量。
+def _pft_prepare(start_date, end_date):
+    """盈利因子共用取数：交易日 / 股票清单 / 全量财务明细（PIT 切片用）。
+
+    一次性读取 [min(td) 前 3 年, max(td)] 公告的财务指标，做全局清洗：
+      - 按 (ts_code, end_date) 去重，保留 ann_date 最新的一条（修正公告覆盖）；
+      - 剔除 end_date < list_date 与 list_date 缺失的上市前报表；
+      - 附带 industry / name，按 (ts_code, end_date) 排序便于 tail(N) 取近 N 期；
+      - ann_arr 为与行对齐的 ann_date 数组，供各截面用 `ann_arr <= td` 做 PIT 过滤。
+
+    返回 (trade_date, stock_info, fina_all, ann_arr)。逐截面的窗口聚合与子项
+    计算内联在 cal_pft_roe / cal_pft_margin 内，本函数只负责取数与清洗。
     """
-    # ---- 1. 交易日序列（升序）----
     trade_date = get_all_date()
     if trade_date is not None and (
         len(trade_date) < 2 or trade_date != sorted(trade_date)
@@ -1123,195 +1504,337 @@ def cal_profit_factor(
             if (start_date is None or t >= start_date)
             and (end_date is None or t <= end_date)
         ]
+    if not trade_date:
+        return [], {}, pd.DataFrame(), np.array([], dtype=str)
 
-    # ---- 2. 股票清单：ts_code -> (name, industry)，并缓存上市日期 ----
     stocks = get_all_stocks()
     stock_info = {
         s.ts_code: (s.name, s.industry if s.industry else "未知")
         for s in stocks
     }
-    # list_date 形如 "YYYYMMDD"；缺失为 None（缺失则视为未正式上市，其报表被剔除）
     list_dates = {s.ts_code: s.list_date for s in stocks}
 
-    # 财务取数字段
-    fina_fields = [
-        "ts_code", "end_date", "roe_yearly", "roe",
-        "grossprofit_margin", "netprofit_margin", "ap_to_ar",
-    ]
+    try:
+        first = datetime.strptime(trade_date[0], "%Y%m%d")
+        start_ann = first.replace(year=first.year - PFT_HISTORY_YEARS).strftime("%Y%m%d")
+    except Exception:
+        start_ann = None
 
-    weights = {
-        "roe_yearly": 1,       # R1 线性映射 [-25,25]->[-100,100]
-        "roe": 1,              # R2 全市场 robust_z_to_score(alpha=0.05)
-        "margin": 1,           # R3 行业内 rank_to_score（金融用 netprofit_margin）
-        "netprofit_margin": 0.5, # R4 行业内 rank_to_score(alpha=0.05)
-        "ap_to_ar": 0.5,       # R5 行业内 rank_to_score（金融置 0）
-        "total_assets": 1,     # R6 总资产（取自 StockBalancesheet）先 log10 平移后行业内 robust_z_to_score(alpha=0.05)
-    }
+    fina = get_fina_indicator_by_ann_date(
+        start_ann_date=start_ann, end_ann_date=trade_date[-1],
+        fields=PFT_FINA_FIELDS,
+    )
+    if fina is None or fina.empty:
+        fina = pd.DataFrame(columns=PFT_FINA_FIELDS)
+    for col in PFT_FINA_FIELDS:
+        if col not in fina.columns:
+            fina[col] = np.nan
+    fina = fina.copy()
+    fina["ann_date"] = fina["ann_date"].astype(str)
+    fina["end_date"] = fina["end_date"].astype(str)
+    fina = fina[fina["ann_date"].notna() & fina["end_date"].notna()]
 
+    # 修正公告去重：同一 (ts_code, end_date) 仅保留 ann_date 最新一条
+    if not fina.empty:
+        fina = (fina.sort_values("ann_date")
+                .drop_duplicates(subset=["ts_code", "end_date"], keep="last"))
+    # 上市日过滤（沿用旧 profit 口径）
+    ld = fina["ts_code"].map(list_dates) if not fina.empty else pd.Series(dtype=object)
+    if not fina.empty:
+        keep = ld.notna() & (fina["end_date"] >= ld.astype(str))
+        fina = fina[keep]
+        fina = fina[fina["ts_code"].isin(stock_info)].copy()
+        fina["industry"] = fina["ts_code"].map(
+            lambda c: stock_info[c][1]
+        )
+        fina["name"] = fina["ts_code"].map(lambda c: stock_info[c][0])
+        for col in PFT_FINA_FIELDS[3:]:
+            fina[col] = pd.to_numeric(fina[col], errors="coerce")
+        fina = fina.sort_values(["ts_code", "end_date"]).reset_index(drop=True)
+
+    # 用 pandas Series（而非 numpy 字符串数组）：新版 numpy 对 <U 数组不支持
+    # .max()，且布尔 Series 可直接用于 fina_all.loc[mask] 的索引对齐。
+    ann_arr = (fina["ann_date"].astype(str)
+               if not fina.empty else pd.Series(dtype=str))
+    print(
+        f"[_pft_prepare] 截面 {len(trade_date)} 期，股票 {len(stock_info)} 只，"
+        f"财务明细 {len(fina)} 行"
+    )
+    return trade_date, stock_info, fina, ann_arr
+
+
+def _pft_upsert(section, td, factor_col, func_name, score):
+    """盈利因子共用落库：组装 DataFrame、向下取整、幂等写入并打印日志。"""
+    s = pd.Series(np.asarray(score, dtype=float), index=section.index).clip(-100, 100)
+    out_df = pd.DataFrame({
+        "ts_code": section.index,
+        "name": section["name"].values,
+        "industry": section["industry"].values,
+        "trade_date": td,
+        factor_col: [int(np.floor(v)) if pd.notna(v) else None for v in s],
+    })
+    out_df = out_df[out_df[factor_col].notna()]
+    if out_df.empty:
+        return
+    out_df[factor_col] = out_df[factor_col].astype(int)
+    upsert_stock_factor(out_df)
+    print(
+        f"[{func_name}] trade_date={td} 写入 {factor_col} 因子 {len(out_df)} 条"
+    )
+
+
+def _pft_panel(fina_all, ann_arr, td, stock_info):
+    """按截面日 td 生成共用窗口面板（内联调用的取数切片工具）。
+
+    为避免把因子计算逻辑拆散，本函数只做「PIT 可见行 → 近 12 期窗口 →
+    股票级聚合列」，不含任何打分；两个因子共用同一份面板。
+    返回 section（index=ts_code，全股票）与 cached_key（截至 td 最新公告日，
+    供调用方做跨截面缓存）。
+    """
+    idx_all = pd.Index(sorted(stock_info.keys()), name="ts_code")
+    section = pd.DataFrame(index=idx_all)
+    section["name"] = [stock_info[c][0] for c in idx_all]
+    section["industry"] = [stock_info[c][1] for c in idx_all]
+    if fina_all.empty or len(ann_arr) == 0:
+        return section, ""
+
+    mask = ann_arr <= td
+    if not mask.any():
+        return section, ""
+    visible = fina_all.loc[mask]
+    cached_key = str(visible["ann_date"].max())
+
+    # 近 12 期（fina_all 已按 ts_code/end_date 排序，tail 即最新 N 期）
+    recent = visible.groupby("ts_code", sort=False).tail(
+        PFT_ROE_PERIODS
+    ).copy()
+    recent["_seq"] = recent.groupby("ts_code", sort=False).cumcount()
+    cnt = recent.groupby("ts_code", sort=False)["_seq"].transform("size")
+    recent["_pos"] = cnt - 1 - recent["_seq"]   # 0=最新，3=第4新，7=上年第4新
+
+    g = recent.groupby("ts_code", sort=False)
+    latest = recent[recent["_pos"] == 0].set_index("ts_code")
+    for col in ("roe_yearly", "netprofit_margin", "ap_to_ar", "tr_yoy"):
+        section[col] = latest[col].reindex(idx_all)
+    roe_std = g["roe_yearly"].std(ddof=1)
+    roe_mean = g["roe_yearly"].mean()
+    roe_valid = g["roe_yearly"].count() >= 3
+    # R2 变异系数 CV = 标准差 / |平均值|；均值为 0 时置 NaN（避免除零与负均值方向反转）
+    with np.errstate(divide="ignore", invalid="ignore"):
+        roe_cv = roe_std / roe_mean.abs()
+    section["roe_cv"] = roe_cv.where(
+        roe_valid & (roe_mean.abs() > 0)
+    ).reindex(idx_all)
+    section["sc_med12"] = g["salescash_to_or"].median().reindex(idx_all)
+    section["oi_mean12"] = g["opincome_of_ebt"].mean().reindex(idx_all)
+    section["npm_mean12"] = g["netprofit_margin"].mean().reindex(idx_all)
+
+    r4 = recent[recent["_pos"] < PFT_MARGIN_PERIODS]
+    g4 = r4.groupby("ts_code", sort=False)
+    gm_mean4 = g4["q_gsprofit_margin"].mean()
+    section["gm_mean4"] = gm_mean4.reindex(idx_all)
+    section["sc_med4"] = g4["salescash_to_or"].median().reindex(idx_all)
+    # 近4期毛利率 − 同 end_date 行业内均值（行业同期中性化差值）
+    ind_gm_mean = visible.groupby(["end_date", "industry"])[
+        "q_gsprofit_margin"
+    ].transform("mean")
+    gm_dev = recent.assign(
+        _gm_dev=recent["q_gsprofit_margin"] - ind_gm_mean.loc[recent.index]
+    )
+    section["gm_dev4"] = (
+        gm_dev[gm_dev["_pos"] < PFT_MARGIN_PERIODS]
+        .groupby("ts_code")["_gm_dev"].mean().reindex(idx_all)
+    )
+
+    # 毛利率斜率：4 期对齐矩阵（列 0=最新 ... 3=最老），向量化最小二乘
+    mat = r4.pivot_table(index="ts_code", columns="_pos",
+                         values="q_gsprofit_margin", aggfunc="mean")
+    for c in (0, 1, 2, 3):
+        if c not in mat.columns:
+            mat[c] = np.nan
+    Y = mat[[0, 1, 2, 3]].to_numpy(dtype=float)
+    x = np.array([3.0, 2.0, 1.0, 0.0])
+    xc = x - x.mean()
+    den = float((xc ** 2).sum())
+    M = np.isfinite(Y)
+    cnt4 = M.sum(axis=1)
+    ysum = np.where(M, Y, 0.0).sum(axis=1)
+    ymean = np.divide(ysum, cnt4, out=np.full(len(ysum), np.nan),
+                      where=cnt4 > 0)
+    Yf = np.where(M, Y, ymean[:, None])
+    num = ((Yf - ymean[:, None]) * xc[None, :]).sum(axis=1)
+    slope = np.divide(num, den, out=np.full(len(num), np.nan),
+                      where=cnt4 >= 3)
+    section["gm_slope4"] = pd.Series(slope, index=mat.index).reindex(idx_all)
+
+    # 行业内同期净利率均值 → 超额净利率（每期比值取近 4 期中位数）
+    ind_mean = visible.groupby(["end_date", "industry"])[
+        "netprofit_margin"
+    ].transform("mean")
+    excess = recent["netprofit_margin"] / ind_mean.loc[recent.index].where(
+        ind_mean.loc[recent.index] > 0
+    )
+    exc = recent.assign(_excess=excess)
+    section["excess_npm4"] = (
+        exc[exc["_pos"] < PFT_MARGIN_PERIODS]
+        .groupby("ts_code")["_excess"].median().reindex(idx_all)
+    )
+
+    # 研发费用率：优先已回填的 rdexp_ratio，缺失时用 rd_exp/total_revenue 兜底
+    rr = recent["rdexp_ratio"].astype(float)
+    rev = recent["total_revenue"].astype(float)
+    rr = rr.fillna(recent["rd_exp"].astype(float) / rev.where(rev > 0) * 100.0)
+    tmp = recent.assign(_rr=rr, _rd=recent["rd_exp"].astype(float))
+    cur = tmp[tmp["_pos"] < PFT_MARGIN_PERIODS].groupby("ts_code")
+    pre = tmp[(tmp["_pos"] >= PFT_MARGIN_PERIODS)
+              & (tmp["_pos"] < 2 * PFT_MARGIN_PERIODS)].groupby("ts_code")
+    rr_ttm = cur["_rr"].mean()
+    rr_prev = pre["_rr"].mean()
+    section["rd_yoy"] = (rr_ttm - rr_prev).reindex(idx_all)
+    rd_ttm = cur["_rd"].median()
+    rd_prev = pre["_rd"].median()
+    section["rd_growth"] = (
+        rd_ttm / rd_prev.where(rd_prev > 0) - 1.0
+    ).reindex(idx_all)
+    return section, cached_key
+
+
+def _pft_run(start_date, end_date, factor_col, func_name, scorer):
+    """盈利因子共用执行骨架：取数 → 逐截面面板 → 子项打分 → 等权合成 → 落库。
+
+    scorer 为接收 section 并返回 (分数列表, 权重列表) 的可调用对象；
+    因子自身的子项公式全部写在各因子函数的 scorer 内。
+    """
+    trade_date, stock_info, fina_all, ann_arr = _pft_prepare(
+        start_date, end_date
+    )
+    if not trade_date:
+        return
+    last_key = None
+    section = None
     for td in trade_date:
-        # ---- 3.1 财务底数（ann_date 窗口：[td 前一年, td]）----
-        try:
-            td_date = datetime.strptime(td, "%Y%m%d")
-            start_ann = (td_date.replace(year=td_date.year - 1)).strftime("%Y%m%d")
-        except Exception:
-            start_ann = None
-        fina_df = get_fina_indicator_by_ann_date(
-            start_ann_date=start_ann, end_ann_date=td, fields=fina_fields,
-        )
-        if fina_df is not None and not fina_df.empty:
-            for col in fina_fields:
-                if col not in fina_df.columns:
-                    fina_df[col] = np.nan
-            # 保留全部报告期（0331/0630/0930/1231），不剔除季报
-            # 每股票取 end_date 最大（最新一期）报告
-            fina_df = (
-                fina_df.sort_values("end_date")
-                .groupby("ts_code", as_index=False)
-                .tail(1)
-            )
-            fina_df = fina_df[fina_df["ts_code"].isin(stock_info)].copy()
-            # 剔除：① 报告期早于上市日期的财务行（上市前报表，无对应 K 线）；
-            #       ② list_date 缺失的股票（视为未正式上市）报表一并剔除。
-            # 仅保留 list_date 存在且 end_date >= list_date 的报表。
-            ld = fina_df["ts_code"].map(list_dates)
-            keep = ld.notna() & (
-                fina_df["end_date"].notna()
-                & (fina_df["end_date"].astype(str) >= ld.astype(str))
-            )
-            fina_df = fina_df[keep]
-        else:
-            fina_df = pd.DataFrame(columns=fina_fields)
-
-        # ---- 3.1b 资产负债表底数（ann_date 窗口：[td 前一年, td]，R6 总资产来源）----
-        bs_df = get_balancesheet_by_ann_date(
-            start_ann_date=start_ann, end_ann_date=td,
-            fields=["ts_code", "end_date", "total_assets"],
-        )
-        if bs_df is not None and not bs_df.empty:
-            for col in ("ts_code", "end_date", "total_assets"):
-                if col not in bs_df.columns:
-                    bs_df[col] = np.nan
-            # 保留全部报告期，每股票取 end_date 最大（最新一期）报告
-            bs_df = (
-                bs_df.sort_values("end_date")
-                .groupby("ts_code", as_index=False)
-                .tail(1)
-            )
-            bs_df = bs_df[bs_df["ts_code"].isin(stock_info)].copy()
-            # 剔除上市前报表与 list_date 缺失的股票（口径同 fina_df）
-            ld = bs_df["ts_code"].map(list_dates)
-            keep = ld.notna() & (
-                bs_df["end_date"].notna()
-                & (bs_df["end_date"].astype(str) >= ld.astype(str))
-            )
-            bs_df = bs_df[keep]
-        else:
-            bs_df = pd.DataFrame(columns=["ts_code", "end_date", "total_assets"])
-
-        # ---- 3.2 合并行业 + 截面（全股票，财务缺失则为 NaN）----
-        section = pd.DataFrame({"ts_code": list(stock_info.keys())})
-        section = section.merge(fina_df, on="ts_code", how="left")
-        section = section.merge(
-            bs_df[["ts_code", "total_assets"]], on="ts_code", how="left"
-        )
-        section["name"] = section["ts_code"].map(lambda c: stock_info[c][0])
-        section["industry"] = section["ts_code"].map(lambda c: stock_info[c][1])
-        # 兜底列存在性
-        for col in ("roe_yearly", "roe", "grossprofit_margin",
-                    "netprofit_margin", "ap_to_ar", "total_assets"):
-            if col not in section.columns:
-                section[col] = np.nan
-
-        # ---- 4.1 R1 roe_yearly：[-25,25] 线性映射至 [-100,100] ----
-        section["r1_score"] = np.clip(section["roe_yearly"] * 4.0, -100.0, 100.0)
-
-        # ---- 4.2 R2 roe：全市场 robust_z_to_score（不做行业中性化）----
-        section["r2_score"] = robust_z_to_score(section["roe"], alpha=0.05)
-
-        # ---- 4.3 R3 行业内毛利率（金融用净利率）----
-        is_finance = section["industry"].apply(
-            lambda x: any(k in (x or "") for k in PROFIT_FINANCE_KEYWORDS)
-        )
-        section["margin"] = np.where(
-            is_finance,
-            section["netprofit_margin"],
-            section["grossprofit_margin"],
-        )
-        section["r3_score"] = section.groupby("industry")["margin"].transform(
-            lambda s: rank_to_score(s, alpha=0.01)
-        )
-
-        # ---- 4.4 R4 净利率：行业内 rank_to_score（行业中性化）----
-        section["r4_score"] = section.groupby("industry")["netprofit_margin"].transform(
-            lambda s: rank_to_score(s, alpha=0.05)
-        )
-
-        # ---- 4.5 R5 行业内经营杠杆强度（金融行业默认输出 0）----
-        section["r5_score"] = section.groupby("industry")["ap_to_ar"].transform(
-            lambda s: rank_to_score(s, alpha=0.05)
-        )
-        section["r5_score"] = np.where(is_finance, 0.0, section["r5_score"])
-
-        # ---- 4.5b R6 总资产（取自 StockBalancesheet，先 log10 平移，再行业内 robust_z_to_score，权重 1）----
-        # 口径：直接取 total_assets；对 total_assets<=0 或缺失的行置 NaN（避免 log10 非正）。
-        ta = section["total_assets"].where(
-            section["total_assets"].notna() & (section["total_assets"] > 0)
-        )
-        # 全截面 log10 平移（min 取全截面，组内各自平移会导致跨组不可比）：
-        # total_assets_log = log10(total_assets - total_assets.min() + 1)，最小值映射为 0，无 inf。
-        total_assets_log = ta.sub(ta.min()).add(1.0)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            total_assets_log = np.where(ta.notna(), np.log10(total_assets_log), np.nan)
-        section["total_assets_log"] = total_assets_log
-        section["r6_score"] = section.groupby("industry")["total_assets_log"].transform(
-            lambda s: robust_z_to_score(s, alpha=0.05)
-        )
-
-        # ---- 4.6 加权合成（缺项按有效权重归一）----
-        score_cols = {
-            "r1_score": "roe_yearly",
-            "r2_score": "roe",
-            "r3_score": "margin",
-            "r4_score": "netprofit_margin",
-            "r5_score": "ap_to_ar",
-            "r6_score": "total_assets",
-        }
-        numerator = pd.Series(0.0, index=section.index)
-        denom = pd.Series(0.0, index=section.index)
-        for sc, base in score_cols.items():
-            w = weights[base]
-            valid = section[sc].notna()
-            numerator = numerator + np.where(valid, section[sc] * w, 0.0)
-            denom = denom + np.where(valid, w, 0.0)
-
-        with np.errstate(divide="ignore", invalid="ignore"):
-            profit_raw = np.where(denom > 0, numerator / denom, np.nan)
-        section["profit"] = profit_raw
-
-        # 向下取整为 int（对齐 StockFactor.profit 的 Integer 类型）
-        section["profit_int"] = section["profit"].apply(
-            lambda v: int(np.floor(v)) if pd.notna(v) else None
-        )
-
-        # ---- 4.7 组装落库 DataFrame ----
-        out_df = pd.DataFrame(
-            {
-                "ts_code": section["ts_code"],
-                "name": section["name"],
-                "industry": section["industry"],
-                "trade_date": td,
-                "profit": section["profit_int"],
-            }
-        )
-        out_df = out_df[out_df["profit"].notna()]
-        out_df["profit"] = out_df["profit"].astype(int)
-
-        if out_df.empty:
+        if fina_all.empty:
+            break
+        # 仅当出现新公告时才重算面板；相邻交易日财务底数不变直接复用
+        key = str(ann_arr[ann_arr <= td].max()) if (ann_arr <= td).any() else ""
+        if key != last_key:
+            section, last_key = _pft_panel(fina_all, ann_arr, td, stock_info)
+        if section is None or section.empty:
             continue
-        upsert_stock_factor(out_df)
-        print(
-            f"[cal_profit_factor] trade_date={td} 写入盈利因子 {len(out_df)} 条"
-        )
+        scores, weights = scorer(section)
+        numerator = np.zeros(len(section), dtype=float)
+        denom = np.zeros(len(section), dtype=float)
+        for sc, w in zip(scores, weights):
+            a = np.asarray(sc, dtype=float)
+            valid = np.isfinite(a)
+            numerator += np.where(valid, a * w, 0.0)
+            denom += np.where(valid, w, 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            score = np.where(denom > 0, numerator / denom, np.nan)
+        _pft_upsert(section, td, factor_col, func_name, score)
+
+
+def _pft_roe_scores(section):
+    """pft_roe 四子项（权重 3:2:2:1）：ROE 水平/稳定性 + 现金含量 + 净利率。"""
+    # R1 roe_yearly 分段：[-20,20] clip 后全市场 robust_z；[20,40] 满分；>40 倒扣
+    roe = section["roe_yearly"].astype(float)
+    base = robust_z_to_score(
+        roe.clip(-PFT_ROE_CLIP, PFT_ROE_CLIP), alpha=PFT_ALPHA
+    )
+    r1 = np.where(
+        roe < -PFT_ROE_CLIP, -100.0,
+        np.where(
+            roe <= PFT_ROE_FULL_LO, base,
+            np.where(
+                roe <= PFT_ROE_FULL_HI, 100.0,
+                100.0 - PFT_ROE_PENALTY * (roe - PFT_ROE_FULL_HI),
+            ),
+        ),
+    )
+    r1 = pd.Series(np.clip(r1, -100.0, 100.0), index=section.index).where(
+        roe.notna()
+    )
+
+    # R2 近12期 ROE 变异系数 CV（std/|mean|）：越小越好，全市场 rank_to_score(alpha=0.05)
+    r2 = rank_to_score(-section["roe_cv"].astype(float), alpha=PFT_ALPHA)
+
+    # R3 近12期净利润含现量均值：反向（越小越好）
+    r3 = rank_to_score(-section["oi_mean12"].astype(float), alpha=PFT_ALPHA)
+
+    # R4 近12期净利率均值：行业内比较
+    r4 = section.groupby("industry")["npm_mean12"].transform(
+        lambda s: rank_to_score(s, alpha=PFT_ALPHA)
+    )
+    return [r1, r2, r3, r4]
+
+
+def _pft_margin_scores(section):
+    """pft_margin 四子项（权重 3:1:1:1）：毛利率水平/形态 + 收入现金 + 研发。"""
+    # R1 近4期毛利率均值 − 行业均值，全市场 robust_z（越大越好）
+    r1 = robust_z_to_score(section["gm_dev4"].astype(float), alpha=PFT_ALPHA)
+
+    # R2 近4期毛利率斜率，全市场 rank_to_score
+    r2 = rank_to_score(section["gm_slope4"].astype(float), alpha=PFT_ALPHA)
+
+    # R3 近4期收入现金比中位数，全市场 rank_to_score
+    r3 = rank_to_score(section["sc_med4"].astype(float), alpha=PFT_ALPHA)
+
+    # R4 研发费用率 TTM 行业内同比，行业内 rank_to_score
+    r4 = section.groupby("industry")["rd_yoy"].transform(
+        lambda s: rank_to_score(s, alpha=PFT_ALPHA)
+    )
+
+    # 金融行业整行剔除（无分数落库）
+    is_fin = section["industry"].apply(
+        lambda x: any(k in str(x or "") for k in PROFIT_FINANCE_KEYWORDS)
+    )
+    for i, sc in enumerate([r1, r2, r3, r4]):
+        if isinstance(sc, pd.Series):
+            sc.loc[is_fin] = np.nan
+        else:
+            sc[is_fin.to_numpy()] = np.nan
+    return [r1, r2, r3, r4]
+
+
+def cal_pft_roe_factor(
+    start_date: str | None = None, end_date: str | None = None
+) -> None:
+    """盈利因子 pft_roe：ROE 水平/稳定性 + 净利润含现量 + 净利率，权重 3:2:2:1。"""
+    def _scores(section):
+        return _pft_roe_scores(section), [3.0, 2.0, 2.0, 1.0]
+    _pft_run(start_date, end_date, "pft_roe", "cal_pft_roe_factor", _scores)
+
+
+def cal_pft_margin_factor(
+    start_date: str | None = None, end_date: str | None = None
+) -> None:
+    """盈利因子：毛利率水平/形态 + 收入现金比 + 研发投入，权重 3:1:1:1（总分 (3R1+R2+R3+R4)/6），剔除金融行业。"""
+    # 先清空窗口内金融行业旧值，确保「整行不落库」不被历史结果残留
+    stmt = update(StockFactor).where(
+        or_(*[
+            StockFactor.industry.like(f"%{k}%")
+            for k in PROFIT_FINANCE_KEYWORDS
+        ])
+    )
+    if start_date:
+        stmt = stmt.where(StockFactor.trade_date >= start_date)
+    if end_date:
+        stmt = stmt.where(StockFactor.trade_date <= end_date)
+    with get_session() as session:
+        result = session.execute(stmt.values(pft_margin=None))
+        session.commit()
+    print(f"[cal_pft_margin_factor] 已清空金融行业旧值 {result.rowcount} 条")
+
+    def _scores(section):
+        return _pft_margin_scores(section), [3.0, 1.0, 1.0, 1.0]
+    _pft_run(start_date, end_date, "pft_margin", "cal_pft_margin_factor", _scores)
+
+
+# 用户口径别名
+cal_pft_roe = cal_pft_roe_factor
+cal_pft_margin = cal_pft_margin_factor
+
+
 
 
 
@@ -1321,7 +1844,7 @@ def cal_growth_factor(
     """
     成长因子（自包含流程函数，逐交易日计算）。
 
-    逐交易日截面计算成长因子并落库到 StockFactor.growth（四子项等权 1:1:1:1）：
+    逐交易日截面计算成长因子并落库到 StockFactor.growth（四子项权重 1:1:1:0，权重和 3）：
       1. 获取全部交易日序列并升序排序，按起止日期过滤；
       2. 获取全部股票清单（代码 / 名称 / 行业）；
       3. 遍历每个交易日的截面：
@@ -1339,10 +1862,10 @@ def cal_growth_factor(
          - R2 营业利润同比 op_yoy：同 R1 变换与标准化，权重 1；
          - R3 经营现金净流量同比 ocf_yoy：同 R1 变换与标准化，权重 1；
          - R4 总营收 total_revenue：取自 StockIncome（利润表），
-           先全截面 log10 平移（log10(x - x.min() + 1)），
-           再行业内 robust_z_to_score(alpha=0.05)，权重 1（奖励规模优势，与增速类子项互补）；
-         5. 加权合成 growth = 1*tr_yoy + 1*op_yoy + 1*ocf_yoy + 1*total_revenue
-         （权重和 4，等权，缺项按有效权重归一），结果向下取整为 int 落库。
+           正值直接 log10（非正/缺失置 NaN，与 cal_size_factor 口径一致），
+           再行业内 robust_z_to_score(alpha=0.05)；体量项当前权重 0，仅保留计算供 A/B 对照；
+         5. 加权合成 growth = 1*tr_yoy + 1*op_yoy + 1*ocf_yoy + 0*total_revenue
+         （权重和 3，缺项按有效权重归一），结果向下取整为 int 落库。
     start_date / end_date 限定计算范围（如某段），默认 None 时为全量。
     """
     # ---- 1. 交易日序列（升序）----
@@ -1376,7 +1899,7 @@ def cal_growth_factor(
         "tr_yoy": 1,        # R1 log10(1+x) 后 全市场 robust_z_to_score(alpha=0.05)
         "op_yoy": 1,        # R2 同上
         "ocf_yoy": 1,       # R3 同上
-        "total_revenue": 1, # R4 总营收（取自 StockIncome）先 log10 平移后行业内 robust_z_to_score(alpha=0.05)，权重 1
+        "total_revenue": 0, # R4 总营收体量项：降权为 0（改回 1 可恢复 A/B 对照）
     }
 
     for td in trade_date:
@@ -1461,11 +1984,15 @@ def cal_growth_factor(
             log_val = log_val.where(base > 0)  # 1+x<=0（同比降幅>=100%）置 NaN
             section[sc] = robust_z_to_score(log_val, alpha=0.05)
 
-        # ---- 4.0 R4 总营收：先全截面 log10 平移（min 取全截面，组内各自平移会跨组不可比），
-        #          再行业内 robust_z_to_score（奖励规模优势，权重 1）----
-        tr_log = section["total_revenue"].sub(section["total_revenue"].min()).add(1.0)
+        # ---- 4.0 R4 总营收：正值直接 log10，再行业内 robust_z_to_score ----
+        # 体量项，当前权重 0；保留取数与计算，便于把权重改回 1 做 A/B 对照。
+        # 口径与 cal_size_factor 一致：非正值与缺失置 NaN，不再做 log10(x - x.min() + 1) 截面平移，
+        # 避免平移基数逐交易日漂移导致同一公司跨日分数不可比。
+        tr = section["total_revenue"].where(
+            section["total_revenue"].notna() & (section["total_revenue"] > 0)
+        )
         with np.errstate(divide="ignore", invalid="ignore"):
-            tr_log = np.where(section["total_revenue"].notna(), np.log10(tr_log), np.nan)
+            tr_log = np.log10(tr)
         section["tr_log"] = tr_log
         section["r4_score"] = section.groupby("industry")["tr_log"].transform(
             lambda s: robust_z_to_score(s, alpha=0.05)
@@ -1522,7 +2049,7 @@ def cal_cash_factor(
     """
     现金因子（自包含流程函数，逐交易日计算）。
 
-    逐交易日计算现金因子并落库到 StockFactor.cash（R1/R2 全市场比较、R3/R4 行业内，四子项等权 1:1:1:1）：
+    逐交易日计算现金因子并落库到 StockFactor.cash（R1/R2 全市场比较、R3/R4 行业内，四子项权重 1:1:1:0，权重和 3）：
       1. 获取全部交易日序列并升序排序，按起止日期过滤；
       2. 获取全部股票清单（代码 / 名称 / 行业 / 上市日期）；
       3. 遍历每个交易日的截面：
@@ -1536,11 +2063,12 @@ def cal_cash_factor(
       4. 子项归一化（R1/R2 全市场比较、R3/R4 行业内中性化，方向统一：变现质量越大越好、杠杆越小越好）：
          - R1 现金收入比 salescash_to_or：全市场 robust_z_to_score(alpha=0.05)，权重 1；
          - R2 净现金利润比 opincome_of_ebt：全市场 robust_z_to_score(alpha=0.05)，权重 1；
-         - R3 带息债务/全部投入资本 int_to_talcap：行业内 rank_to_score(alpha=0.05)
+         - R3 带息债务/全部投入资本 int_to_talcap：行业内 robust_z_to_score(alpha=0.05)
            后翻转（×-1，越小越好），权重 1；
-         - R4 现金规模：经营现金流净额 n_cashflow_act，先全截面 log10 平移
-          （log10(x - x.min() + 1)），再行业内 robust_z_to_score(alpha=0.05)，权重 1；
-      5. 加权合成 cash = 2*R1 + 2*R2 + 1*R3（权重和 5，缺项按有效权重归一），
+         - R4 现金规模：经营现金流净额 n_cashflow_act，正值直接 log10
+          （非正/缺失置 NaN，与 cal_size_factor 口径一致），
+          再行业内 robust_z_to_score(alpha=0.05)；体量项当前权重 0，仅保留计算供 A/B 对照；
+      5. 加权合成 cash = 1*R1 + 1*R2 + 1*R3 + 0*R4（权重和 3，缺项按有效权重归一），
          结果向下取整为 int 落库。
     start_date / end_date 限定计算范围（如某段），默认 None 时为全量。
     """
@@ -1576,7 +2104,7 @@ def cal_cash_factor(
         "r1_score": 1,       # R1 现金收入比：行业内 robust_z_to_score(alpha=0.05)，权重 1
         "r2_score": 1,       # R2 净现金利润比：行业内 robust_z_to_score(alpha=0.05)，权重 1
         "r3_score": 1,       # R3 带息债务占比：行业内 robust_z_to_score 后翻转，权重 1
-        "r4_score": 1,       # R4 现金规模：经营现金流净额，行业内 robust_z_to_score，权重 1
+        "r4_score": 0,       # R4 现金规模体量项：降权为 0（改回 1 可恢复 A/B 对照）
     }
 
     for td in trade_date:
@@ -1666,17 +2194,21 @@ def cal_cash_factor(
         )
         section["r3_score"] = (-r3).where(section["int_to_talcap"].notna())
 
-        # ---- 4.4 R4 现金规模：经营现金流净额，先全截面 log10 平移（min 取全截面），
-        #          再行业内 robust_z_to_score（方向 +）----
-        cf_log = section["n_cashflow_act"].sub(section["n_cashflow_act"].min()).add(1.0)
+        # ---- 4.4 R4 现金规模：经营现金流净额正值直接 log10，再行业内 robust_z_to_score（方向 +）----
+        # 体量项，当前权重 0；保留取数与计算，便于把权重改回 1 做 A/B 对照。
+        # 口径与 cal_size_factor 一致：非正值与缺失置 NaN，不再做 log10(x - x.min() + 1) 截面平移；
+        # 经营现金流可为负且极值大，平移基数逐日跳变会严重污染跨交易日可比性。
+        cf = section["n_cashflow_act"].where(
+            section["n_cashflow_act"].notna() & (section["n_cashflow_act"] > 0)
+        )
         with np.errstate(divide="ignore", invalid="ignore"):
-            cf_log = np.where(section["n_cashflow_act"].notna(), np.log10(cf_log), np.nan)
+            cf_log = np.log10(cf)
         section["cf_log"] = cf_log
         section["r4_score"] = section.groupby("industry")["cf_log"].transform(
             lambda s: robust_z_to_score(s, alpha=0.05)
         )
 
-        # ---- 加权合成（缺项按有效权重归一，四子项等权 1:1:1:1）----
+        # ---- 加权合成（缺项按有效权重归一，四子项权重 1:1:1:0，权重和 3）----
         score_cols = {
             "r1_score": "salescash_to_or",
             "r2_score": "opincome_of_ebt",
@@ -1766,12 +2298,12 @@ def cal_all_factors(df: pd.DataFrame) -> pd.DataFrame:
     pd.DataFrame
         含 13 列、因子列全为空的因子表骨架：
         ts_code, name, trade_date,
-        size, valuation, volility, reverse,
+        size, valuation, vol, reverse,
         profit, growth, cash, supply, moat。
     """
     expected_cols = [
         "ts_code", "name", "trade_date",
-        "size", "valuation", "volility", "reverse",
+        "size", "valuation", "vol", "reverse",
         "profit", "growth", "cash", "supply", "moat",
     ]
     skeleton = pd.DataFrame(
@@ -1794,19 +2326,28 @@ def cal_all_factors(df: pd.DataFrame) -> pd.DataFrame:
 # ======================================================================
 
 # 每周增量重算的因子清单：(名称, 流程函数)。因子间无依赖，顺序固定仅为日志稳定。
+# 当前仅注册已实现并已生成历史的 7 个因子；成长 / 现金因子暂不纳入周更，
+# 对应函数定义保留备查，待计算口径与历史回填确认后再取消注释。
 WEEKLY_FACTORS = [
     ("size", cal_size_factor),
-    ("valuation", cal_valuation_factor),
-    ("volatility", cal_volatility_factor),
-    ("reverse", cal_reverse_factor),
-    ("profit", cal_profit_factor),
-    ("growth", cal_growth_factor),
-    ("cash", cal_cash_factor),
+    ("val_dv", cal_val_dv_factor),
+    ("val_ebs", cal_val_ebs_factor),
+    ("vol", cal_vol_factor),
+    ("rvs", cal_rvs_factor),
+    ("pft_roe", cal_pft_roe_factor),
+    ("pft_margin", cal_pft_margin_factor),
+    # ("growth", cal_growth_factor),   # 暂不周更：写 growth 列被 upsert 白名单忽略，待拆分 gth_tr/gth_op
+    # ("cash", cal_cash_factor),       # 暂不周更：尚未纳入本周更口径
 ]
 
-# 参与覆盖率统计的 7 个因子列
-WEEKLY_FACTOR_COLS = ("size", "valuation", "volility", "reverse",
-                      "profit", "growth", "cash")
+# 参与覆盖率统计的 6 个因子列（列名对齐 StockFactor ORM 实际字段）。
+# 反转因子 rvs 不纳入覆盖率守卫：历史周 rvs 覆盖率不足时会被误判为
+# "周未写完"而反复向前顺延，故保持原有守卫口径。
+# gth_tr / cash 暂不纳入守卫：对应因子未参与周更，历史列为空会被误判为"周未写完"。
+WEEKLY_FACTOR_COLS = ("size", "val_dv", "val_ebs", "vol",
+                      "pft_roe", "pft_margin")
+# 历史守卫口径（保留备查）：("size", "val_dv", "val_ebs", "vol",
+#                          "pft_roe", "pft_margin", "gth_tr", "cash")
 
 # 因子覆盖率下限：若窗口起点「上一周」的因子覆盖率低于此值，
 # 则把窗口起点向前顺延至上一周（连续不足时持续顺延），避免漏算不完整的周。
@@ -1951,22 +2492,24 @@ def _check_factor_dependencies(end_date: str) -> dict:
 def cal_factors_weekly(start_date: str | None = None,
                        end_date: str | None = None) -> dict:
     """
-    每周增量重算已实现的 7 个因子，使 stock_factor 随基础数据同步推进。
+    每周增量重算当前已注册的 7 个因子（size / val_dv / val_ebs / vol / rvs /
+    pft_roe / pft_margin），使 stock_factor 随基础数据同步推进。
 
     窗口：
       - start_date 缺省取 stock_factor 现有 max(trade_date)（含边界，重算无害）；
       - end_date   缺省取今天；两者均可显式传入以覆盖（便于小窗口试跑）。
 
     历史依赖延展（关键）：
-      - 波动率因子需向前延展 VOL_LOOKBACK_WEEKS 周（4 周累计换手率），
-        反转因子需向前延展 REV_LOOKBACK_WEEKS 周（60 周均线乖离率）；
+      - 波动率因子需向前延展 VOL_LOOKBACK_WEEKS 周（12 周日均换手率），
+        反转因子需向前延展 REV_LOOKBACK_WEEKS 周（rolling 窗口与 streak 状态）；
       - 延展一律在**因子函数内部**完成，本驱动**不**在窗口层面前移 start，
         从而保证所有因子的落库窗口严格保持 [start_date, end_date]、不改写历史存量。
 
     覆盖率守卫（仅当 start_date 缺省、由函数自动推导时生效）：
-      - 若「上一周（上一个可用截面）」的 7 因子覆盖率不足 WEEKLY_COVERAGE_MIN
-        （默认 90%；口径：该截面下每个因子列的非空股票数 / 该截面股票行数），
-        即 7 个因子未覆盖该截面 90% 的股票时，把窗口起点向前顺延至该周；
+      - 若「上一周（上一个可用截面）」的 6 个守卫因子（WEEKLY_FACTOR_COLS）
+        覆盖率不足 WEEKLY_COVERAGE_MIN（默认 90%；口径：该截面下每个因子列的
+        非空股票数 / 该截面股票行数），即任一守卫因子未覆盖该截面 90% 的股票时，
+        把窗口起点向前顺延至该周；
       - 连续不足时持续向前顺延，直到某周达标或已到可用序列开头；
       - 显式传入 start_date 时不启用该守卫，保持调用者意图。
 
@@ -2037,7 +2580,7 @@ def cal_factors_weekly(start_date: str | None = None,
     print(f"[cal_factors_weekly] 窗口内可用截面 {len(window_dates)} 个"
           f"（{window_dates[0]} ~ {window_dates[-1]}）")
 
-    # ---- 依次重算 7 个因子 ----
+    # ---- 依次重算 WEEKLY_FACTORS 中当前注册的 7 个因子 ----
     results: dict = {}
     for name, fn in WEEKLY_FACTORS:
         print("\n" + "=" * 66)
@@ -2084,20 +2627,22 @@ def cal_factors_weekly(start_date: str | None = None,
 # 5. 本地测试入口（仅用于调试，直接 `python factor.py` 运行）
 #    - 测试0：构造假截面数据，验证 cal_all_factors 骨架聚合与 13 列对齐。
 #    - 测试1：调用真实 cal_size_factor()，逐交易日计算并落库规模因子。
-#    - 测试2：调用真实 cal_valuation_factor()，逐交易日计算并落库估值因子。
-#    - 测试3：调用真实 cal_volatility_factor()，逐周频截面计算并落库波动率因子。
-#    - 测试4：调用真实 cal_reverse_factor()，逐周频截面计算并落库反转因子。
-#    - 测试5：调用真实 cal_profit_factor()，逐交易日计算并落库盈利因子。
+#    - 测试2：分别调用真实 cal_val_dv_factor() / cal_val_ebs_factor()，逐周频计算并落库估值因子。
+#    - 测试3：调用真实 cal_vol_factor()，逐周频截面计算并落库波动率因子。
+#    - 测试4：调用真实 cal_rvs_factor()，逐周频计算并落库反转因子。
+#    - 测试5：分别调用 cal_pft_roe_factor() / cal_pft_margin_factor()，
+#            逐交易日计算并落库两个盈利因子。
 #    - 测试6：调用真实 cal_growth_factor()，逐交易日计算并落库成长因子。
 #    - 测试7：调用真实 cal_cash_factor()，逐交易日计算并落库现金因子。
 # ======================================================================
 if __name__ == "__main__":
-    # 每周增量重算因子：自动解析窗口 → 依次调用 7 个因子 → 汇总耗时/行数
+    # 每周增量重算因子：自动解析窗口 → 依次调用 7 个已注册因子 → 汇总耗时/行数
     cal_factors_weekly()
 
     # ===================== 历史参考：旧测试块（保留备查，不再执行）=====================
-    '''
+    
     # ===================== 测试1：真实规模因子计算 =====================
+    '''
     print("\n" + "=" * 70)
     print("测试1：调用真实 cal_size_factor() 逐交易日计算并落库")
     print("=" * 70)
@@ -2105,36 +2650,41 @@ if __name__ == "__main__":
     #cal_size_factor("20180601","20211231")
     print("测试1 完成：规模因子已写入 StockFactor 表。")
     
+    
     # ===================== 测试2：真实估值因子计算 =====================
     print("\n" + "=" * 70)
-    print("测试2：调用真实 cal_valuation_factor() 逐交易日计算并落库")
+    print("测试2：分别调用 cal_val_dv_factor() / cal_val_ebs_factor() 逐周频计算并落库")
     print("=" * 70)
-    cal_valuation_factor()
-    #cal_valuation_factor("20180601","20211231")
-    print("测试2 完成：估值因子已写入 StockFactor 表。")
+    cal_val_dv_factor()
+    #cal_val_ebs_factor()
+    #cal_val_dv_factor("20180601","20211231")
+    #cal_val_ebs_factor("20180601","20211231")
+    print("测试2 完成：val_dv / val_ebs 已写入 StockFactor 表。")
     
     # ===================== 测试3：真实波动率因子计算 =====================
     print("\n" + "=" * 70)
-    print("测试3：调用真实 cal_volatility_factor() 逐周频截面计算并落库")
+    print("测试3：调用真实 cal_vol_factor() 逐周频截面计算并落库")
     print("=" * 70)
-    cal_volatility_factor()
-    #cal_volatility_factor("20180601","20211231")
+    cal_vol_factor()
+    #cal_vol_factor("20180601","20211231")
     print("测试3 完成：波动率因子已写入 StockFactor 表。")
     
     # ===================== 测试4：真实反转因子计算 =====================
     print("\n" + "=" * 70)
-    print("测试4：调用真实 cal_reverse_factor() 逐周频截面计算并落库反转因子")
+    print("测试4：调用 cal_rvs_factor()  逐周频计算并落库")
     print("=" * 70)
-    cal_reverse_factor()
-    #cal_reverse_factor("20180601","20211231")
-    print("测试4 完成：反转因子已写入 StockFactor 表。")
+    cal_rvs_factor()
+    print("测试4 完成：rvs 已写入 StockFactor 表。")
+    
     # ===================== 测试5：真实盈利因子计算 =====================
     print("\n" + "=" * 70)
-    print("测试5：调用真实 cal_profit_factor() 逐交易日计算并落库盈利因子")
+    print("测试5：分别调用 cal_pft_roe_factor() / cal_pft_margin_factor()")
     print("=" * 70)
-    cal_profit_factor()
-    #cal_profit_factor("20180601","20211231")
-    print("测试5 完成：盈利因子已写入 StockFactor 表。")
+    cal_pft_roe_factor()
+    cal_pft_margin_factor()
+    #cal_pft_roe_factor("20180601","20211231")
+    #cal_pft_margin_factor("20180601","20211231")
+    print("测试5 完成：pft_roe / pft_margin 已写入 StockFactor 表。")
     
     # ===================== 测试6：真实成长因子计算 =====================
     print("\n" + "=" * 70)

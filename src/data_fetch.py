@@ -12,6 +12,7 @@ import os
 import sys
 
 import pandas as pd
+from sqlalchemy import update
 
 # 兼容多种运行方式：确保项目根目录（config.py 所在）与 src 目录（database.py 所在）
 # 均在 sys.path 中，使 `python src/data_fetch.py`（任意 CWD）与在 src 内直接运行
@@ -22,7 +23,7 @@ for _p in (_SRC_DIR, _ROOT_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from database import get_engine, get_session, init_db, StockList, StockManagers, StockCompany, StockBalancesheet, StockIncome, StockCashflow, StockFinaIndicator, StockWeekly, StockWeeklyIndicator, StockDailyBasic, TradeCal, upsert_stock_list, upsert_stock_managers, upsert_stock_company, upsert_stock_balancesheet, upsert_stock_income, upsert_stock_cashflow, upsert_stock_fina_indicator, upsert_stock_weekly, upsert_stock_weekly_indicator, upsert_stock_daily_basic, upsert_trade_cal
+from database import get_engine, get_session, init_db, StockList, StockManagers, StockCompany, StockBalancesheet, StockIncome, StockCashflow, StockFinaIndicator, StockForecast, StockDividend, StockRepurchase, StockHolderTrade, StockWeekly, StockWeeklyIndicator, StockDailyBasic, TradeCal, upsert_stock_list, upsert_stock_managers, upsert_stock_company, upsert_stock_balancesheet, upsert_stock_income, upsert_stock_cashflow, upsert_stock_fina_indicator, upsert_stock_forecast, upsert_stock_dividend, upsert_stock_repurchase, upsert_stock_holdertrade, upsert_stock_weekly, upsert_stock_weekly_indicator, upsert_stock_daily_basic, upsert_trade_cal, StockTop10Holder, upsert_stock_top10_holder, IndList, upsert_ind_list
 from config import (
     TUSHARE_TOKEN,
     REPORT_START_DATE,
@@ -35,6 +36,98 @@ from config import (
 import tushare as ts
 ts.set_token(TUSHARE_TOKEN)
 _pro = ts.pro_api()
+
+
+# 业绩预告（forecast）请求字段：官方 doc_id=45 的 12 个标准输出字段
+# + update_flag / notice_times（第三方文档列出、官方页面未列出，需实跑核实；
+#   若接口不返回，upsert 阶段自动容忍、该列保持 NULL）。
+FORECAST_TUSHARE_FIELDS = (
+    "ts_code,ann_date,end_date,type,"
+    "p_change_min,p_change_max,net_profit_min,net_profit_max,last_parent_net,"
+    "first_ann_date,summary,change_reason,update_flag,notice_times"
+)
+
+# 分红送股（dividend）请求字段：官方 wctapi/documents/103.md 输出 16 字段。
+# base_date / base_share 官方默认不显示，此处显式请求，需实跑核实；
+# 接口不返回时 upsert 阶段自动容忍、该列保持 NULL。
+DIVIDEND_TUSHARE_FIELDS = (
+    "ts_code,end_date,ann_date,div_proc,"
+    "stk_div,stk_bo_rate,stk_co_rate,cash_div,cash_div_tax,"
+    "record_date,ex_date,pay_date,div_listdate,imp_ann_date,"
+    "base_date,base_share"
+)
+
+# 股票回购（repurchase）请求字段：官方 doc_id=124 输出全部 9 字段，均默认显示。
+# 输入参数只有 ann_date / start_date / end_date（公告日期），没有 ts_code，
+# 因此本接口按公告日逐日拉全市场，而非逐股抓取。
+REPURCHASE_TUSHARE_FIELDS = (
+    "ts_code,ann_date,end_date,proc,exp_date,"
+    "vol,amount,high_limit,low_limit"
+)
+
+# 每周调度时默认向前回补的公告日天数，避免每次全历史逐日扫描。
+# 首次全量补齐可用 start_date=REPORT_START_DATE 显式调用各 fetch 函数。
+FORECAST_WEEKLY_LOOKBACK_DAYS = 90
+DIVIDEND_WEEKLY_LOOKBACK_DAYS = 90
+REPURCHASE_WEEKLY_LOOKBACK_DAYS = 90
+
+# 股东增减持（stk_holdertrade）请求字段：官方 doc_id=175 输出 14 字段。
+# 输入参数为 ts_code / ann_date / start_date / end_date / trade_type / holder_type，
+# 均为公告日期口径；本模块按 ann_date 逐日拉全市场。
+# begin_date / close_date / cur_stage 官方默认不显示，此处显式请求（需实跑核实）；
+# 接口未返回的列由 upsert 阶段自动容忍、该列保持 NULL。
+# 官方限量：单次最大 3000 行，至少 2000 积分方可调取。
+HOLDERTRADE_TUSHARE_FIELDS = (
+    "ts_code,ann_date,holder_name,holder_type,in_de,"
+    "change_vol,change_ratio,after_share,after_ratio,"
+    "avg_price,total_share,begin_date,close_date,cur_stage"
+)
+
+# 单日返回达到此行数时提示可能触发官方单次上限。
+HOLDERTRADE_MAX_ROWS_PER_REQ = 3000
+
+# ===== 股东增减持接口限速（官方 stk_holdertrade 限制 100 次/分钟）=====
+# 基础延时 0.7 秒 ≈ 85.7 次/分钟，留约 14% 余量，避免稳态触发限流。
+HOLDERTRADE_REQUEST_DELAY = 0.7
+# 命中「频率超限」后等待官方 1 分钟计数窗口重置再重试。
+HOLDERTRADE_RATE_LIMIT_WAIT_SECONDS = 60
+# 单日最多重试次数（重试耗尽则跳过该日，留给后续续跑补抓）。
+HOLDERTRADE_MAX_RETRIES = 3
+# 每周调度时默认向前回补的公告日天数，与回购一致，避免全历史逐日扫描。
+# 首次全量补齐可用 fetch_stock_holdertrade(start_date=REPORT_START_DATE)。
+HOLDERTRADE_WEEKLY_LOOKBACK_DAYS = 90
+
+# ===== 十大股东 / 十大流通股东（top10_holders / top10_floatholders）=====
+# 两接口输出字段完全一致，统一写入 StockTop10Holder，用 source 区分。
+# 官方限制：至少 2000 积分、单次最多返回 6000 行，需按 offset/limit 分页。
+# 实测：不传 ts_code、只传 period 即可拉全市场（2024 年报约 10 页 / 5.9 万行）。
+# hold_change：0=持股不变，NULL=新进股东，禁止 fillna(0)。
+TOP10_TUSHARE_FIELDS = (
+    "ts_code,ann_date,end_date,holder_name,hold_amount,"
+    "hold_ratio,hold_float_ratio,hold_change,holder_type"
+)
+TOP10_MAX_ROWS_PER_REQ = 6000
+TOP10_REQUEST_DELAY = 0.7
+TOP10_RATE_LIMIT_WAIT_SECONDS = 60
+TOP10_MAX_RETRIES = 3
+# source -> Tushare 接口方法名
+TOP10_SOURCE_APIS = {
+    "holder": "top10_holders",
+    "floatholder": "top10_floatholders",
+}
+# 库中「已有财报期」来源：四张财报主表的 distinct end_date
+TOP10_REPORT_MODELS = (
+    StockBalancesheet, StockIncome, StockCashflow, StockFinaIndicator,
+)
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """识别 Tushare 频率超限错误（兼容官方中英文报错文案）。"""
+    msg = str(exc)
+    return (
+        "频率超限" in msg
+        or "100次/分钟" in msg
+        or "rate limit" in msg.lower()
+    )
 
 
 def fetch_stock_list() -> pd.DataFrame:
@@ -67,6 +160,266 @@ def fetch_stock_list() -> pd.DataFrame:
         upsert_stock_list(df)
 
     return df
+
+
+# 显式 industry -> sector 映射：由 ind_list 全部行业逐一归位，不再靠关键词模糊匹配。
+# 22 个 sector，按商业模式相似性 / 产业链关联划分；新增行业必须先登记，否则 sync_ind_list 报错。
+INDUSTRY_SECTOR_MAP = {
+    # 油气煤炭（化石能源；定价差异由 INDUSTRY_CYCLE_DRIVER_OVERRIDE 保留）
+    "煤炭开采": "油气煤炭",
+    "焦炭加工": "油气煤炭",
+    "石油开采": "油气煤炭",
+    "石油加工": "油气煤炭",
+    "石油贸易": "油气煤炭",
+    # 金属
+    "铜": "金属",
+    "特种钢": "金属",
+    "铅锌": "金属",
+    "铝": "金属",
+    "普钢": "金属",
+    "小金属": "金属",
+    "黄金": "金属",
+    "钢加工": "金属",
+    # 化工化纤 / 橡塑轻工
+    "化工原料": "化工化纤",
+    "化纤": "化工化纤",
+    "农药化肥": "化工化纤",
+    "塑料": "橡塑轻工",
+    "橡胶": "橡塑轻工",
+    "染料涂料": "橡塑轻工",
+    "造纸": "橡塑轻工",
+    # 房地产
+    "园区开发": "房地产",
+    "区域地产": "房地产",
+    "全国地产": "房地产",
+    "房产服务": "房地产",
+    # 建筑建材
+    "玻璃": "建筑建材",
+    "工程机械": "建筑建材",
+    "水泥": "建筑建材",
+    "其他建材": "建筑建材",
+    "建筑工程": "建筑建材",
+    "矿物制品": "建筑建材",
+    "装修装饰": "建筑建材",
+    "陶瓷": "建筑建材",
+    # 专用机械 / 通用机械
+    "专用机械": "专用机械",
+    "船舶": "通用机械",
+    "化工机械": "通用机械",
+    "运输设备": "通用机械",
+    "机械基件": "通用机械",
+    "农用机械": "通用机械",
+    "机床制造": "通用机械",
+    "纺织机械": "通用机械",
+    "轻工机械": "通用机械",
+    # 电气设备 / 电器仪表
+    "电气设备": "电气设备",
+    "电器仪表": "电器仪表",
+    # 半导体 / 元器件 / ICT设备
+    "半导体": "半导体",
+    "元器件": "元器件",
+    "IT设备": "ICT设备",
+    "通信设备": "ICT设备",
+    # 软件服务 / 互联网传媒
+    "软件服务": "软件服务",
+    "出版业": "互联网传媒",
+    "影视音像": "互联网传媒",
+    "互联网": "互联网传媒",
+    "广告包装": "互联网传媒",
+    # 食品饮料
+    "白酒": "食品饮料",
+    "啤酒": "食品饮料",
+    "红黄酒": "食品饮料",
+    "软饮料": "食品饮料",
+    "乳制品": "食品饮料",
+    "食品": "食品饮料",
+    # 农林牧渔
+    "饲料": "农林牧渔",
+    "农业综合": "农林牧渔",
+    "种植业": "农林牧渔",
+    "林业": "农林牧渔",
+    "渔业": "农林牧渔",
+    # 家电日化
+    "家用电器": "家电日化",
+    "家居用品": "家电日化",
+    "电器连锁": "家电日化",
+    "日用化工": "家电日化",
+    # 汽车产业链
+    "汽车配件": "汽车产业链",
+    "汽车整车": "汽车产业链",
+    "摩托车": "汽车产业链",
+    "汽车服务": "汽车产业链",
+    # 纺服零售
+    "商贸代理": "纺服零售",
+    "纺织": "纺服零售",
+    "综合类": "纺服零售",
+    "服饰": "纺服零售",
+    "百货": "纺服零售",
+    "其他商业": "纺服零售",
+    "商品城": "纺服零售",
+    "批发业": "纺服零售",
+    "超市连锁": "纺服零售",
+    # 休闲服务
+    "旅游景点": "休闲服务",
+    "文教休闲": "休闲服务",
+    "旅游服务": "休闲服务",
+    "酒店餐饮": "休闲服务",
+    # 制药
+    "生物制药": "医药生物",
+    "中成药": "医药生物",
+    "化学制药": "医药生物",
+    # 医疗服务
+    "医药商业": "医疗服务",
+    "医疗保健": "医疗服务",
+    # 金融
+    "银行": "金融",
+    "证券": "金融",
+    "多元金融": "金融",
+    "保险": "金融",
+    # 公共事业
+    "路桥": "公共事业",
+    "水务": "公共事业",
+    "火力发电": "公共事业",
+    "水力发电": "公共事业",
+    "供气供热": "公共事业",
+    "环境保护": "公共事业",
+    "新型电力": "公共事业",
+    "港口": "公共事业",
+    "公共交通": "公共事业",
+    "公路": "公共事业",
+    "铁路": "公共事业",
+    "机场": "公共事业",
+    "电信运营": "公共事业",
+    # 运输服务
+    "水运": "运输服务",
+    "航空": "运输服务",
+    "空运": "运输服务",
+    "仓储物流": "运输服务",
+}
+
+CYCLE_DRIVER_BY_SECTOR = {
+    "油气煤炭": "化石能源驱动",
+    "金属": "全球价格驱动",
+    "化工化纤": "价格成本驱动",
+    "橡塑轻工": "价格成本驱动",
+    "房地产": "地产基建驱动",
+    "建筑建材": "地产基建驱动",
+    "专用机械": "产能驱动",
+    "通用机械": "产能驱动",
+    "电气设备": "产能驱动",
+    "电器仪表": "产能驱动",
+    "半导体": "技术驱动",
+    "元器件": "技术政策驱动",
+    "ICT设备": "技术政策驱动",
+    "汽车产业链": "需求驱动",
+    "软件服务": "技术驱动",
+    "互联网传媒": "技术政策驱动",
+    "食品饮料": "稳定需求",
+    "农林牧渔": "供给周期驱动",
+    "家电日化": "需求驱动",
+    "纺服零售": "需求驱动",
+    "休闲服务": "需求驱动",
+    "医药生物": "政策研发驱动",
+    "医疗服务": "政策研发驱动",
+    "金融": "信用利率驱动",
+    "公共事业": "监管稳定",
+    "运输服务": "运价驱动",
+}
+
+# 油气煤炭内部定价机制不同：煤炭国内定价、石油全球定价，用行业级覆盖保留差异。
+INDUSTRY_CYCLE_DRIVER_OVERRIDE = {
+    "煤炭开采": "国内供需驱动",
+    "焦炭加工": "国内供需驱动",
+    "石油开采": "全球价格驱动",
+    "石油加工": "全球价格驱动",
+    "石油贸易": "全球价格驱动",
+}
+
+
+def sync_ind_list() -> pd.DataFrame:
+    """
+    基于 stock_list 最新全量数据重算行业清单，并 upsert 到 ind_list。
+
+    统计口径：
+      - industry       : stock_list.industry，去空、去首尾空格
+      - n_stocks       : 行业成分股数
+      - n_active       : 上市状态 list_status=L 的成分股数
+      - list_date_min  : 行业内最早上市日
+      - list_date_max  : 行业内最晚上市日
+      - is_finance     : sector == 金融 时置 True
+      - sector         : 按 INDUSTRY_SECTOR_MAP 显式归类
+      - cycle_driver   : 按 sector 映射利润周期驱动
+    要求 INDUSTRY_SECTOR_MAP 覆盖全部 industry，缺失直接报错（不重不漏）。
+    末尾同步把 industry -> sector 回填到 StockList.sector。
+    ind_code 暂不赋值，保留为 NULL。
+    """
+    print("=" * 50)
+    print("sync_ind_list：基于 stock_list 重算行业清单...")
+    print("=" * 50)
+
+    with get_session() as session:
+        rows = session.query(
+            StockList.industry,
+            StockList.list_status,
+            StockList.list_date,
+        ).all()
+
+    df = pd.DataFrame(rows, columns=["industry", "list_status", "list_date"])
+    df = df.dropna(subset=["industry"]).copy()
+    df["industry"] = df["industry"].astype(str).str.strip()
+    df = df[df["industry"] != ""]
+    if df.empty:
+        print("stock_list 无有效行业数据，跳过。")
+        return pd.DataFrame()
+
+    df["list_date"] = df["list_date"].astype("string").str.strip()
+    df.loc[df["list_date"].isin(["", "None", "nan", "NaT"]), "list_date"] = pd.NA
+    df["_active"] = df["list_status"].astype(str).str.upper().eq("L").astype(int)
+
+    ind_df = (
+        df.groupby("industry", sort=False)
+          .agg(
+              n_stocks=("industry", "size"),
+              n_active=("_active", "sum"),
+              list_date_min=("list_date", "min"),
+              list_date_max=("list_date", "max"),
+          )
+          .reset_index()
+    )
+    missing = sorted(set(ind_df["industry"]) - set(INDUSTRY_SECTOR_MAP))
+    if missing:
+        raise ValueError(f"INDUSTRY_SECTOR_MAP 缺少行业映射：{missing}")
+    ind_df["sector"] = ind_df["industry"].map(INDUSTRY_SECTOR_MAP)
+    ind_df["is_finance"] = ind_df["sector"].eq("金融")
+    ind_df["cycle_driver"] = ind_df["sector"].map(CYCLE_DRIVER_BY_SECTOR)
+    driver_override = ind_df["industry"].map(INDUSTRY_CYCLE_DRIVER_OVERRIDE)
+    ind_df["cycle_driver"] = driver_override.fillna(ind_df["cycle_driver"])
+    assert not ind_df["sector"].isna().any()
+    assert not ind_df["sector"].isin(["综合其他", "待分类"]).any()
+    assert not ind_df["cycle_driver"].isna().any()
+    ind_df = ind_df[[
+        "industry", "sector", "cycle_driver",
+        "n_stocks", "n_active", "list_date_min", "list_date_max", "is_finance",
+    ]]
+
+    added, updated = upsert_ind_list(ind_df)
+    print(
+        f"sync_ind_list 完成：行业 {len(ind_df)} 个，"
+        f"新增 {added} 条，更新 {updated} 条"
+    )
+
+    with get_session() as session:
+        for industry, sector in ind_df[["industry", "sector"]].itertuples(
+            index=False, name=None
+        ):
+            session.execute(
+                update(StockList)
+                .where(StockList.industry == industry)
+                .values(sector=sector),
+                execution_options={"synchronize_session": False},
+            )
+        print(f"已回填 StockList.sector：{len(ind_df)} 个行业")
+    return ind_df
 
 
 def fetch_daily_basic(
@@ -1024,6 +1377,832 @@ def fetch_stock_cashflow(delay: float = 0.2, skip_existing: bool = True,
     return result
 
 
+def fetch_stock_forecast(
+    delay: float = 0.2,
+    skip_existing: bool = True,
+    start_date: str = REPORT_START_DATE,
+    end_date: str | None = None,
+) -> pd.DataFrame:
+    """
+    按公告日逐日获取 A 股业绩预告数据（Tushare forecast 接口）并写入数据库。
+
+    实测（2026-11-29）：不传 ts_code、仅传 ann_date 即可全市场拉取
+    （20260430 单日返回 2 行），故改为与 repurchase / holdertrade 同构的
+    按公告日逐日抓取模式，替代原先「逐股 × 2012 年至今全历史」的低效方案。
+
+    续传策略：
+      - skip_existing=True 时预加载库内已有 ann_date 集合，跳过已抓过的日期；
+      - 落库由 upsert_stock_forecast 按三键（ts_code+end_date+ann_date）
+        整体去重，保留首次预告与历次修正公告；
+      - 已知缺陷：某日若没有任何预告公告，该日期不会入库，下次运行仍会
+        重新请求该日；配合近 90 天窗口开销可控。
+
+    全量入口：首次补齐可传 start_date=REPORT_START_DATE（20120101），
+    约 5400 次调用，按 delay=0.2 约 18 分钟，仅需执行一次。
+
+    参数:
+        delay:         每次调用之间的延时秒数（默认 0.2）
+        skip_existing: 是否跳过库内已有 ann_date（默认 True）
+        start_date:    公告起始日期 YYYYMMDD（默认 config.REPORT_START_DATE）
+        end_date:      公告结束日期 YYYYMMDD（默认今天）
+    返回:
+        DataFrame，包含本次拉取到的业绩预告记录（去重前）
+    """
+    print("=" * 50)
+    print("fetch_stock_forecast：按公告日逐日获取业绩预告...")
+    print("=" * 50)
+
+    if end_date is None:
+        end_date = pd.Timestamp.now().strftime("%Y%m%d")
+
+    start_ts = pd.to_datetime(str(start_date), format="%Y%m%d")
+    end_ts = pd.to_datetime(str(end_date), format="%Y%m%d")
+    if start_ts > end_ts:
+        print(f"错误: start_date({start_date}) 晚于 end_date({end_date})")
+        return pd.DataFrame()
+
+    ann_dates = [
+        d.strftime("%Y%m%d")
+        for d in pd.date_range(start=start_ts, end=end_ts, freq="D")
+    ]
+
+    existing_dates: set = set()
+    if skip_existing:
+        with get_session() as session:
+            rows = session.query(StockForecast.ann_date).distinct().all()
+        existing_dates = {
+            str(r[0]).replace("-", "") for r in rows if r[0] is not None
+        }
+
+    total = len(ann_dates)
+    print(f"公告日范围 {start_date} ~ {end_date}，共 {total} 天；"
+          f"库内已有 {len(existing_dates)} 个公告日\n")
+
+    BATCH = 100
+    all_dfs = []
+    batch_dfs = []
+    fetched_days = 0
+    skipped_days = 0
+
+    def _flush(batch: list) -> None:
+        if not batch:
+            return
+        chunk = pd.concat(batch, ignore_index=True)
+        upsert_stock_forecast(chunk)
+
+    date_cols = ("ann_date", "end_date", "first_ann_date")
+    for idx, ann in enumerate(ann_dates, start=1):
+        if skip_existing and ann in existing_dates:
+            skipped_days += 1
+            if idx % BATCH == 0:
+                _flush(batch_dfs)
+                batch_dfs = []
+            continue
+
+        print(f"[{idx}/{total}] 正在获取 {ann} 的业绩预告 ...")
+        try:
+            df = _pro.forecast(ann_date=ann, fields=FORECAST_TUSHARE_FIELDS)
+            if df is not None and not df.empty:
+                for col in date_cols:
+                    if col in df.columns:
+                        df[col] = df[col].map(
+                            lambda v: str(v).replace("-", "") if pd.notna(v) else None
+                        )
+                print(f"  [OK] 获取 {len(df)} 条业绩预告")
+                all_dfs.append(df)
+                batch_dfs.append(df)
+                fetched_days += 1
+            else:
+                print(f"  - 当日无业绩预告")
+        except Exception as e:
+            print(f"  [FAIL] 获取失败: {e}")
+
+        if idx % BATCH == 0:
+            _flush(batch_dfs)
+            batch_dfs = []
+            print(f"  -- 已分批写入前 {idx} 天的数据 --")
+
+        if idx < total:
+            time.sleep(delay)
+
+    _flush(batch_dfs)
+
+    print(f"\n汇总：跳过已有公告日 {skipped_days} 天，有效拉取 {fetched_days} 天")
+    if skipped_days:
+        print("  注：无预告公告的日期不会入库，下次仍会重新请求（不影响数据正确性）")
+
+    if not all_dfs:
+        print("没有需要补抓的业绩预告数据。")
+        return pd.DataFrame()
+
+    result = pd.concat(all_dfs, ignore_index=True)
+    print(f"本次共拉取 {len(result)} 条业绩预告，已按三键去重写入数据库")
+    return result
+
+
+
+
+def fetch_stock_dividend(
+    delay: float = 0.2,
+    skip_existing: bool = True,
+    start_date: str = REPORT_START_DATE,
+    end_date: str | None = None,
+) -> pd.DataFrame:
+    """
+    按公告日逐日获取 A 股分红送股数据（Tushare dividend 接口）并写入数据库。
+
+    实测（2026-11-29）：不传 ts_code、仅传 ann_date 即可全市场拉取
+    （20260430 单日返回 370 行），故改为与 repurchase / holdertrade 同构的
+    按公告日逐日抓取模式，替代原先「逐股 × 2000 年至今全历史」的低效方案。
+
+    续传策略：
+      - skip_existing=True 时预加载库内已有 ann_date 集合，跳过已抓过的日期；
+      - 主键四列（ts_code+end_date+ann_date+div_proc）为空的记录在 fetch
+        阶段过滤，空值不污染主键；
+      - 落库由 upsert_stock_dividend 按四键整体去重，保留同一分红年度从
+        预案到实施的全部进度版本；
+      - 已知缺陷：某日若没有分红公告，该日期不会入库，下次运行仍会
+        重新请求该日；配合近 90 天窗口开销可控。
+
+    全量入口：首次补齐可传 start_date=REPORT_START_DATE（20120101），
+    约 5400 次调用，按 delay=0.2 约 18 分钟，仅需执行一次。
+
+    参数:
+        delay:         每次调用之间的延时秒数（默认 0.2）
+        skip_existing: 是否跳过库内已有 ann_date（默认 True）
+        start_date:    公告起始日期 YYYYMMDD（默认 config.REPORT_START_DATE）
+        end_date:      公告结束日期 YYYYMMDD（默认今天）
+    返回:
+        DataFrame，包含本次拉取到的分红送股记录（去重前）
+    """
+    print("=" * 50)
+    print("fetch_stock_dividend：按公告日逐日获取分红送股...")
+    print("=" * 50)
+
+    if end_date is None:
+        end_date = pd.Timestamp.now().strftime("%Y%m%d")
+
+    start_ts = pd.to_datetime(str(start_date), format="%Y%m%d")
+    end_ts = pd.to_datetime(str(end_date), format="%Y%m%d")
+    if start_ts > end_ts:
+        print(f"错误: start_date({start_date}) 晚于 end_date({end_date})")
+        return pd.DataFrame()
+
+    ann_dates = [
+        d.strftime("%Y%m%d")
+        for d in pd.date_range(start=start_ts, end=end_ts, freq="D")
+    ]
+
+    existing_dates: set = set()
+    if skip_existing:
+        with get_session() as session:
+            rows = session.query(StockDividend.ann_date).distinct().all()
+        existing_dates = {
+            str(r[0]).replace("-", "") for r in rows if r[0] is not None
+        }
+
+    total = len(ann_dates)
+    print(f"公告日范围 {start_date} ~ {end_date}，共 {total} 天；"
+          f"库内已有 {len(existing_dates)} 个公告日\n")
+
+    BATCH = 100
+    all_dfs = []
+    batch_dfs = []
+    fetched_days = 0
+    skipped_days = 0
+    skipped_pk = 0        # 主键列为空被跳过的记录数（汇总时打印一次）
+
+    def _flush(batch: list) -> None:
+        if not batch:
+            return
+        chunk = pd.concat(batch, ignore_index=True)
+        upsert_stock_dividend(chunk)
+
+    date_cols = (
+        "ann_date", "end_date", "record_date", "ex_date", "pay_date",
+        "div_listdate", "imp_ann_date", "base_date",
+    )
+    pk_cols = ["ts_code", "end_date", "ann_date", "div_proc"]
+    for idx, ann in enumerate(ann_dates, start=1):
+        if skip_existing and ann in existing_dates:
+            skipped_days += 1
+            if idx % BATCH == 0:
+                _flush(batch_dfs)
+                batch_dfs = []
+            continue
+
+        print(f"[{idx}/{total}] 正在获取 {ann} 的分红送股 ...")
+        try:
+            df = _pro.dividend(ann_date=ann, fields=DIVIDEND_TUSHARE_FIELDS)
+            if df is not None and not df.empty:
+                for col in date_cols:
+                    if col in df.columns:
+                        df[col] = df[col].map(
+                            lambda v: str(v).replace("-", "") if pd.notna(v) else None
+                        )
+                missing_pk = [c for c in pk_cols if c not in df.columns]
+                if missing_pk:
+                    print(f"  [FAIL] 返回数据缺少主键列 {missing_pk}，跳过当日")
+                    skipped_pk += len(df)
+                else:
+                    valid = df[pk_cols].notna().all(axis=1)
+                    for col in pk_cols:
+                        valid &= df[col].astype(str).str.strip().ne("")
+                    n_invalid = int((~valid).sum())
+                    if n_invalid:
+                        skipped_pk += n_invalid
+                        df = df[valid]
+                    if not df.empty:
+                        print(f"  [OK] 获取 {len(df)} 条分红送股记录")
+                        all_dfs.append(df)
+                        batch_dfs.append(df)
+                        fetched_days += 1
+            else:
+                print(f"  - 当日无分红送股记录")
+        except Exception as e:
+            print(f"  [FAIL] 获取失败: {e}")
+
+        if idx % BATCH == 0:
+            _flush(batch_dfs)
+            batch_dfs = []
+            print(f"  -- 已分批写入前 {idx} 天的数据 --")
+
+        if idx < total:
+            time.sleep(delay)
+
+    _flush(batch_dfs)
+
+    print(f"\n汇总：跳过已有公告日 {skipped_days} 天，有效拉取 {fetched_days} 天")
+    if skipped_pk:
+        print(f"警告：因主键列为空跳过 {skipped_pk} 条记录（未落库）")
+    if skipped_days:
+        print("  注：无分红公告的日期不会入库，下次仍会重新请求（不影响数据正确性）")
+
+    if not all_dfs:
+        print("没有需要补抓的分红送股数据。")
+        return pd.DataFrame()
+
+    result = pd.concat(all_dfs, ignore_index=True)
+    print(f"本次共拉取 {len(result)} 条分红送股，已按四键去重写入数据库")
+    return result
+
+
+
+
+def fetch_stock_repurchase(
+    delay: float = 0.2,
+    skip_existing: bool = True,
+    start_date: str = REPORT_START_DATE,
+    end_date: str | None = None,
+) -> pd.DataFrame:
+    """
+    按公告日逐日获取 A 股股票回购数据（Tushare repurchase 接口）并写入数据库。
+
+    与 forecast / dividend / holdertrade 同为「按公告日逐日拉全市场」架构：
+    repurchase 官方输入参数只有 ann_date / start_date / end_date（均为公告
+    日期），**没有 ts_code**，因此本函数遍历 start_date ~ end_date 的每个
+    日期，逐日调用 _pro.repurchase(ann_date=YYYYMMDD) 拉取当日全市场回购记录。
+
+    续传策略：
+      - skip_existing=True 时预加载库内已有 ann_date 集合，跳过已抓过的日期；
+      - 已知缺陷：某日若没有任何回购公告，该日期不会被记入表中，下次运行
+        仍会重新请求该日。这不会造成重复数据，只是多一次空请求；配合较小的
+        start_date 窗口（如每周近 90 天）可把开销控制在可接受范围。
+
+    说明：
+      - 单次返回恰好 2000 行时打印告警（官方注明「都不填时单次默认返回
+        2000 条」，逐日拉通常远低于此，达到上限可能意味着截断）；
+      - 落库去重由 upsert_stock_repurchase 按 9 个业务字段整体签名完成，
+        本函数只负责拉取与拼接；
+      - 不传 ts_code，不使用报告期完备性逻辑；end_date 字段是「截止日期」，
+        exp_date 是「过期日期」，二者均非报告期。
+
+    参数:
+        delay:         每次调用之间的延时秒数（默认 0.2）
+        skip_existing: 是否跳过库内已有 ann_date（默认 True）
+        start_date:    公告起始日期 YYYYMMDD（默认 config.REPORT_START_DATE）
+        end_date:      公告结束日期 YYYYMMDD（默认今天）
+    返回:
+        DataFrame，包含本次拉取到的回购记录（去重前）
+    """
+    print("=" * 50)
+    print("fetch_stock_repurchase：按公告日逐日获取股票回购...")
+    print("=" * 50)
+
+    if end_date is None:
+        end_date = pd.Timestamp.now().strftime("%Y%m%d")
+
+    start_ts = pd.to_datetime(str(start_date), format="%Y%m%d")
+    end_ts = pd.to_datetime(str(end_date), format="%Y%m%d")
+    if start_ts > end_ts:
+        print(f"错误: start_date({start_date}) 晚于 end_date({end_date})")
+        return pd.DataFrame()
+
+    dates = pd.date_range(start=start_ts, end=end_ts, freq="D")
+    ann_dates = [d.strftime("%Y%m%d") for d in dates]
+
+    # 预加载已抓过的公告日（去重依据是全字段签名，这里仅用于跳过整日重复扫描）
+    existing_dates: set = set()
+    if skip_existing:
+        with get_session() as session:
+            rows = session.query(StockRepurchase.ann_date).distinct().all()
+        existing_dates = {
+            str(r[0]).replace("-", "") for r in rows if r[0] is not None
+        }
+
+    total = len(ann_dates)
+    print(f"公告日范围 {start_date} ~ {end_date}，共 {total} 天；"
+          f"库内已有 {len(existing_dates)} 个公告日\n")
+
+    BATCH = 100
+    all_dfs = []          # 收集本次拉取记录，用于最终返回
+    batch_dfs = []        # 收集待批量 upsert 的记录
+    fetched_days = 0
+    skipped_days = 0
+
+    def _flush(batch: list) -> None:
+        if not batch:
+            return
+        chunk = pd.concat(batch, ignore_index=True)
+        upsert_stock_repurchase(chunk)
+
+    # NaN 需保持为空值，不能 astype(str) 变成 "nan" 污染全字段签名
+    date_cols = ("ann_date", "end_date", "exp_date")
+    for idx, ann in enumerate(ann_dates, start=1):
+        if skip_existing and ann in existing_dates:
+            skipped_days += 1
+            if idx % BATCH == 0:
+                _flush(batch_dfs)
+                batch_dfs = []
+            continue
+
+        print(f"[{idx}/{total}] 正在获取 {ann} 的股票回购 ...")
+        try:
+            df = _pro.repurchase(ann_date=ann, fields=REPURCHASE_TUSHARE_FIELDS)
+            if df is not None and not df.empty:
+                for col in date_cols:
+                    if col in df.columns:
+                        df[col] = df[col].map(
+                            lambda v: str(v).replace("-", "") if pd.notna(v) else None
+                        )
+                if len(df) >= 2000:
+                    print(f"  ! 警告：{ann} 返回 {len(df)} 行，达到 2000 条上限，"
+                          f"可能被截断，建议按更细粒度复核")
+                print(f"  ✓ 获取 {len(df)} 条回购记录")
+                all_dfs.append(df)
+                batch_dfs.append(df)
+                fetched_days += 1
+            else:
+                print(f"  - 当日无回购记录")
+        except Exception as e:
+            print(f"  ✗ 获取失败: {e}")
+
+        # 每 100 天批量 upsert 一次
+        if idx % BATCH == 0:
+            _flush(batch_dfs)
+            batch_dfs = []
+            print(f"  -- 已分批写入前 {idx} 天的数据 --")
+
+        # 单次调用之间延时（最后一天不需要延时）
+        if idx < total:
+            time.sleep(delay)
+
+    # 剩余批次 upsert
+    _flush(batch_dfs)
+
+    print(f"\n汇总：跳过已有公告日 {skipped_days} 天，有效拉取 {fetched_days} 天")
+    if skipped_days:
+        print("  注：无回购公告的日期不会入库，下次仍会重新请求（不影响数据正确性）")
+
+    if not all_dfs:
+        print("没有需要补抓的股票回购数据。")
+        return pd.DataFrame()
+
+    result = pd.concat(all_dfs, ignore_index=True)
+    print(f"本次共拉取 {len(result)} 条回购记录，已按全字段签名去重写入数据库")
+    return result
+
+
+def fetch_stock_holdertrade(
+    delay: float = HOLDERTRADE_REQUEST_DELAY,
+    skip_existing: bool = True,
+    start_date: str = REPORT_START_DATE,
+    end_date: str | None = None,
+) -> pd.DataFrame:
+    """
+    按公告日逐日获取 A 股股东增减持数据（Tushare stk_holdertrade 接口）并写入数据库。
+
+    与 fetch_stock_repurchase 同构：按公告日期遍历 start_date ~ end_date 的每一天，
+    逐日调用 _pro.stk_holdertrade(ann_date=YYYYMMDD, fields=...) 拉取当日全市场
+    增减持公告明细，不按 ts_code 逐股请求，避免约 5000 次调用/轮。
+
+    取数口径：
+      - ann_date / start_date / end_date 均为「公告日期」，不是财报报告期；
+      - begin_date / close_date 是增减持计划的起止日期，与公告日期不同；
+      - 字段清单见 HOLDERTRADE_TUSHARE_FIELDS（官方 doc_id=175 共 14 字段）；
+        begin_date / close_date / cur_stage 官方默认不显示，显式请求需实跑核实；
+        接口未返回的列由 upsert 阶段自动容忍、保持 NULL。
+
+    续传策略：
+      - skip_existing=True 时预加载库内已有 ann_date 集合，跳过已抓过的日期；
+      - 落库由 upsert_stock_holdertrade 按 14 个业务字段整体签名二次去重，
+        保证重复运行不会重复落库；
+      - 已知缺陷：某日若没有任何增减持公告，该日期不会入库，下次运行仍会
+        重新请求该日；不影响数据正确性，配合有限窗口（如近一年）开销可控。
+
+    说明：
+      - 官方单次上限 3000 行，达到该行数时打印截断告警；
+      - 该接口至少需要 2000 积分，且需可用网络/代理；
+      - 官方限频 100 次/分钟：默认延时 HOLDERTRADE_REQUEST_DELAY=0.7 秒
+        （约 85 次/分钟，留安全余量）；命中「频率超限」时按
+        HOLDERTRADE_RATE_LIMIT_WAIT_SECONDS(60 秒) 退避，最多重试
+        HOLDERTRADE_MAX_RETRIES(3 次)；重试耗尽则跳过该日并计入失败汇总，
+        可由后续续跑补抓（本函数入口的 delay 会覆盖默认值，请勿显式传 0.2）；
+      - 日期列的 NaN 保持 None，禁止 astype(str) 生成 "nan" 污染全字段签名。
+
+    参数:
+        delay:         每次调用之间的延时秒数（默认 HOLDERTRADE_REQUEST_DELAY=0.7）
+        skip_existing: 是否跳过库内已有 ann_date（默认 True）
+        start_date:    公告起始日期 YYYYMMDD（默认 config.REPORT_START_DATE）
+        end_date:      公告结束日期 YYYYMMDD（默认今天）
+    返回:
+        DataFrame，包含本次拉取到的股东增减持记录（去重前）
+    """
+    print("=" * 50)
+    print("fetch_stock_holdertrade：按公告日逐日获取股东增减持...")
+    print("=" * 50)
+
+    if end_date is None:
+        end_date = pd.Timestamp.now().strftime("%Y%m%d")
+
+    start_ts = pd.to_datetime(str(start_date), format="%Y%m%d")
+    end_ts = pd.to_datetime(str(end_date), format="%Y%m%d")
+    if start_ts > end_ts:
+        print(f"错误: start_date({start_date}) 晚于 end_date({end_date})")
+        return pd.DataFrame()
+
+    dates = pd.date_range(start=start_ts, end=end_ts, freq="D")
+    ann_dates = [d.strftime("%Y%m%d") for d in dates]
+
+    # 预加载已抓过的公告日（去重依据是全字段签名，这里仅用于跳过整日重复扫描）
+    existing_dates: set = set()
+    if skip_existing:
+        with get_session() as session:
+            rows = session.query(StockHolderTrade.ann_date).distinct().all()
+        existing_dates = {
+            str(r[0]).replace("-", "") for r in rows if r[0] is not None
+        }
+
+    total = len(ann_dates)
+    print(f"公告日范围 {start_date} ~ {end_date}，共 {total} 天；"
+          f"库内已有 {len(existing_dates)} 个公告日\n")
+
+    BATCH = 100
+    all_dfs = []          # 收集本次拉取记录，用于最终返回
+    batch_dfs = []        # 收集待批量 upsert 的记录
+    fetched_days = 0
+    skipped_days = 0
+    failed_days = 0
+    failed_examples: list[str] = []
+
+    def _flush(batch: list) -> None:
+        if not batch:
+            return
+        chunk = pd.concat(batch, ignore_index=True)
+        upsert_stock_holdertrade(chunk)
+
+    # NaN 需保持为空值，不能 astype(str) 变成 "nan" 污染全字段签名
+    date_cols = ("ann_date", "begin_date", "close_date")
+    for idx, ann in enumerate(ann_dates, start=1):
+        if skip_existing and ann in existing_dates:
+            skipped_days += 1
+            if idx % BATCH == 0:
+                _flush(batch_dfs)
+                batch_dfs = []
+            continue
+
+        print(f"[{idx}/{total}] 正在获取 {ann} 的股东增减持 ...")
+        df = None
+        last_error: Exception | None = None
+        rate_limited = False
+        for attempt in range(HOLDERTRADE_MAX_RETRIES + 1):
+            try:
+                df = _pro.stk_holdertrade(
+                    ann_date=ann, fields=HOLDERTRADE_TUSHARE_FIELDS
+                )
+                last_error = None
+                break
+            except Exception as e:
+                last_error = e
+                if _is_rate_limit_error(e) and attempt < HOLDERTRADE_MAX_RETRIES:
+                    rate_limited = True
+                    wait = HOLDERTRADE_RATE_LIMIT_WAIT_SECONDS
+                    print(f"  ! 频率超限，等待 {wait} 秒后重试 "
+                          f"({attempt + 1}/{HOLDERTRADE_MAX_RETRIES}) ...")
+                    time.sleep(wait)
+                    continue
+                break
+
+        if last_error is not None:
+            failed_days += 1
+            if len(failed_examples) < 10:
+                failed_examples.append(f"{ann}({str(last_error)[:80]})")
+            print(f"  ✗ 获取失败: {last_error}")
+        elif df is not None and not df.empty:
+            for col in date_cols:
+                if col in df.columns:
+                    df[col] = df[col].map(
+                        lambda v: str(v).replace("-", "") if pd.notna(v) else None
+                    )
+            if len(df) >= HOLDERTRADE_MAX_ROWS_PER_REQ:
+                print(f"  ! 警告：{ann} 返回 {len(df)} 行，达到 "
+                      f"{HOLDERTRADE_MAX_ROWS_PER_REQ} 条上限，"
+                      f"可能被截断，建议按更细粒度复核")
+            print(f"  ✓ 获取 {len(df)} 条股东增减持记录")
+            all_dfs.append(df)
+            batch_dfs.append(df)
+            fetched_days += 1
+        else:
+            print(f"  - 当日无增减持公告")
+
+        # 每 100 天批量 upsert 一次
+        if idx % BATCH == 0:
+            _flush(batch_dfs)
+            batch_dfs = []
+            print(f"  -- 已分批写入前 {idx} 天的数据 --")
+
+        # 单次调用之间延时：已因限流退避等待过则不再叠加常规延时
+        if idx < total and not rate_limited:
+            time.sleep(delay)
+
+    # 剩余批次 upsert
+    _flush(batch_dfs)
+
+    print(f"\n汇总：跳过已有公告日 {skipped_days} 天，有效拉取 {fetched_days} 天，"
+          f"失败 {failed_days} 天")
+    if failed_examples:
+        print(f"  失败日期示例（最多 10 个）：{', '.join(failed_examples)}")
+        print("  注：失败日期未落库，重跑本函数（skip_existing=True）即可自动补抓")
+    if skipped_days:
+        print("  注：无增减持公告的日期不会入库，下次仍会重新请求（不影响数据正确性）")
+
+    if not all_dfs:
+        print("没有需要补抓的股东增减持数据。")
+        return pd.DataFrame()
+
+    result = pd.concat(all_dfs, ignore_index=True)
+    print(f"本次共拉取 {len(result)} 条股东增减持记录，已按全字段签名去重写入数据库")
+    return result
+
+
+# ===================== 十大股东 / 十大流通股东（按报告期分页抓取） =====================
+def _top10_db_report_periods() -> set[str]:
+    """
+    读取四张财报主表的 distinct end_date，统一为 8 位 YYYYMMDD。
+
+    作为「库中已有财报期」来源，与季度报告期集合取交集，避免抓取项目库里
+    根本没有对应财报的报告期。不同财报表入库格式可能带 '-'，此处统一去除。
+    """
+    periods: set[str] = set()
+    with get_session() as session:
+        for model in TOP10_REPORT_MODELS:
+            for (raw,) in session.query(model.end_date).distinct().all():
+                if raw is None:
+                    continue
+                s = str(raw).replace("-", "").strip()
+                if len(s) == 8 and s.isdigit():
+                    periods.add(s)
+    return periods
+
+
+def _top10_peak_periods(d: date | None = None) -> list[str]:
+    """
+    按披露高峰月推导应补抓的报告期（REPORT_PEAK_MONTHS = 4/8/10 月）：
+      4 月  -> 上一年年报 1231 + 当年一季报 0331
+      8 月  -> 当年半年报 0630
+      10 月 -> 当年三季报 0930
+    其它月份返回空列表。
+    """
+    if d is None:
+        d = date.today()
+    y = d.year
+    if d.month == 4:
+        return [f"{y - 1}1231", f"{y}0331"]
+    if d.month == 8:
+        return [f"{y}0630"]
+    if d.month == 10:
+        return [f"{y}0930"]
+    return []
+
+
+def _top10_target_periods(periods: list[str] | None,
+                          start_period: str,
+                          peak_periods_only: bool) -> list[str]:
+    """
+    待抓报告期 = 季度报告期集合 ∩ 库中已有财报 end_date，再按调用参数裁剪。
+    - periods 不为 None：只保留显式指定的报告期（仍受交集约束）
+    - peak_periods_only：只保留当前披露高峰月对应的报告期；
+      非高峰月被强制调用时退化为「最新一个已有报告期」，避免空跑
+    - 两者皆无：返回 2012 年至今全部交集报告期（历史全量）
+    """
+    quarterly = {
+        p for p in _generate_report_periods(date.today()) if p >= start_period
+    }
+    in_db = _top10_db_report_periods()
+    candidate = sorted(quarterly & in_db)
+
+    if periods is not None:
+        wanted = {str(x).replace("-", "") for x in periods}
+        return [p for p in candidate if p in wanted]
+
+    if peak_periods_only:
+        peak = set(_top10_peak_periods())
+        if not peak:
+            return candidate[-1:] if candidate else []
+        return [p for p in candidate if p in peak]
+
+    return candidate
+
+
+def _top10_fetch_period_source(period: str, source: str,
+                              delay: float) -> tuple[pd.DataFrame, int, str | None]:
+    """
+    分页拉满「单个报告期 × 单个来源」的全市场数据。
+
+    返回 (合并 DataFrame, 页数, 错误原因)。任一页失败即整块失败，
+    由调用方丢弃已拉页，保证「报告期 × 来源」写入的原子性——否则
+    部分写入会让 skip_existing 误判该组合已完成，造成永久缺数据。
+
+    失败页不写入、不标记完成，重跑 fetch_stock_top10_holder 会自动补抓。
+    """
+    api_name = TOP10_SOURCE_APIS[source]
+    frames: list[pd.DataFrame] = []
+    offset = 0
+    pages = 0
+
+    while True:
+        df = None
+        last_error: Exception | None = None
+        for attempt in range(TOP10_MAX_RETRIES + 1):
+            try:
+                df = getattr(_pro, api_name)(
+                    period=period,
+                    offset=offset,
+                    limit=TOP10_MAX_ROWS_PER_REQ,
+                    fields=TOP10_TUSHARE_FIELDS,
+                )
+                last_error = None
+                break
+            except Exception as e:
+                last_error = e
+                if _is_rate_limit_error(e) and attempt < TOP10_MAX_RETRIES:
+                    wait = TOP10_RATE_LIMIT_WAIT_SECONDS
+                    print(f"  ! 频率超限，等待 {wait} 秒后重试 "
+                          f"({attempt + 1}/{TOP10_MAX_RETRIES}) ...")
+                    time.sleep(wait)
+                    continue
+                break
+
+        if last_error is not None:
+            merged = (pd.concat(frames, ignore_index=True) if frames
+                      else pd.DataFrame())
+            return merged, pages, f"{type(last_error).__name__}: {last_error}"
+
+        if df is None or df.empty:
+            break
+        frames.append(df)
+        pages += 1
+        offset += len(df)
+        if len(df) < TOP10_MAX_ROWS_PER_REQ:
+            break
+        if delay > 0:
+            time.sleep(delay)
+
+    merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    return merged, pages, None
+
+
+def fetch_stock_top10_holder(
+    periods: list[str] | None = None,
+    start_period: str = REPORT_START_DATE,
+    skip_existing: bool = True,
+    delay: float = TOP10_REQUEST_DELAY,
+    sources: tuple[str, ...] = ("holder", "floatholder"),
+    peak_periods_only: bool = False,
+    return_raw: bool = False,
+) -> pd.DataFrame:
+    """
+    按报告期分页抓取十大股东 / 十大流通股东，写入 stock_top10_holder。
+
+    报表期口径：_generate_report_periods 生成的季度期（每年 4 期，不早于
+    start_period=REPORT_START_DATE）∩ 库中四张财报主表已有的 distinct end_date。
+    每个「报告期 × 来源」独立分页（limit=6000，offset 递增至返回不足一页），
+    全页成功后才一次性 upsert，失败整块跳过、重跑自动补抓。
+
+    参数:
+        periods:            显式指定报告期列表（YYYYMMDD），仍受交集约束；
+                            适合单期试拉，如 periods=["20241231"]
+        start_period:       历史起点，默认 config.REPORT_START_DATE（20120101）
+        skip_existing:      跳过库中已有 (end_date, source) 组合，默认 True
+        delay:              每页请求后的延时秒数，默认 TOP10_REQUEST_DELAY(0.7)
+        sources:            要抓的来源，默认 ("holder", "floatholder")
+        peak_periods_only:  仅抓当前披露高峰月对应的最新报告期（供
+                            update_weekly 使用），不重跑历史全量
+        return_raw:        返回本次拉取的原始明细（默认返回轻量汇总表，
+                            不拼接全历史，避免内存膨胀）
+    返回:
+        DataFrame：默认轻量汇总，每个「报告期 × 来源」一行，含
+        period / source / pages / rows / new_rows / status / error；
+        return_raw=True 时返回合并后的原始明细。
+    """
+    print("=" * 60)
+    print("fetch_stock_top10_holder：按报告期分页抓取十大股东 / 十大流通股东")
+    print("=" * 60)
+    init_db()
+
+    target = _top10_target_periods(periods, start_period, peak_periods_only)
+    if not target:
+        print("无待抓报告期（季度报告期 ∩ 库中财报期为空，或高峰期无对应报告期）")
+        return pd.DataFrame()
+
+    done: set[tuple[str, str]] = set()
+    if skip_existing:
+        with get_session() as session:
+            done = {
+                (str(e).replace("-", ""), s)
+                for e, s in session.query(
+                    StockTop10Holder.end_date, StockTop10Holder.source
+                ).distinct().all()
+                if e is not None and s is not None
+            }
+
+    todo = [
+        (per, src) for per in target for src in sources
+        if not (skip_existing and (per, src) in done)
+    ]
+    skipped = len(target) * len(sources) - len(todo)
+    print(f"待抓报告期 {len(target)} 个 × 来源 {len(sources)} 个，"
+          f"跳过已完成 {skipped} 个组合，剩余 {len(todo)} 个")
+
+    summary_rows: list[dict] = []
+    raw_frames: list[pd.DataFrame] = []
+    failed = 0
+    total_new = 0
+
+    for idx, (period, source) in enumerate(todo, 1):
+        print(f"[{idx}/{len(todo)}] period={period} source={source} ...")
+        df, pages, err = _top10_fetch_period_source(period, source, delay)
+
+        if err is not None:
+            failed += 1
+            print(f"  [FAIL] 拉取失败（本块不写入，重跑自动补抓）：{err[:120]}")
+            summary_rows.append({
+                "period": period, "source": source, "pages": pages,
+                "rows": 0, "new_rows": 0, "status": "failed", "error": err,
+            })
+            continue
+
+        if df.empty:
+            print("  - 该报告期无数据")
+            summary_rows.append({
+                "period": period, "source": source, "pages": pages,
+                "rows": 0, "new_rows": 0, "status": "empty", "error": "",
+            })
+            continue
+
+        df["source"] = source
+        # 日期列归一为 8 位；其余字段（含 holder_name、hold_change）原样保留
+        for col in ("ann_date", "end_date"):
+            if col in df.columns:
+                df[col] = df[col].map(
+                    lambda v: str(v).replace("-", "") if pd.notna(v) else None
+                )
+
+        added, _ = upsert_stock_top10_holder(
+            df, scope_end_date=period, scope_source=source
+        )
+        total_new += added
+        print(f"  [OK] {pages} 页 / {len(df)} 行 / 新增 {added} 条")
+        summary_rows.append({
+            "period": period, "source": source, "pages": pages,
+            "rows": len(df), "new_rows": added, "status": "ok", "error": "",
+        })
+        if return_raw:
+            raw_frames.append(df)
+
+    summary = pd.DataFrame(summary_rows, columns=[
+        "period", "source", "pages", "rows", "new_rows", "status", "error",
+    ])
+    print(f"\n汇总：处理 {len(todo)} 个组合，成功 "
+          f"{len(todo) - failed} 个，失败 {failed} 个，新增 {total_new} 条")
+    if failed:
+        print("  注：失败的「报告期 × 来源」未落库，重跑本函数"
+              "（skip_existing=True）即可自动补抓")
+
+    if return_raw and raw_frames:
+        return pd.concat(raw_frames, ignore_index=True)
+    return summary
+
 def fetch_stock_weekly(delay: float = 0.2, skip_existing: bool = True,
                       start_date: str = "20120101") -> pd.DataFrame:
     """
@@ -1625,12 +2804,26 @@ def update_weekly(delay: float = WEEKLY_UPDATE_DELAY,
       3. stock_daily_basic        —— 每日指标（按各股已存最大交易日增量）
       4. stock_weekly             —— 周K行情（后复权，逐股增量）
       5. stock_weekly_indicator   —— 周K技术指标（派生表，仅补缺失周）
-      6. 财报类（仅披露高峰期）    —— fina_indicator 及占位字段回填 +
-                                     资产负债表 / 利润表 / 现金流量表
+      6. stock_forecast           —— 业绩预告（每周固定步骤，按公告日补新）
+      7. stock_dividend           —— 分红送股（每周固定步骤，按公告日补新）
+      8. stock_repurchase         —— 股票回购（每周固定步骤，不受披露高峰门控）
+      9. stock_holdertrade        —— 股东增减持（每周固定步骤，不受披露高峰门控）
+      10. 财报类（仅披露高峰期）   —— fina_indicator 及占位字段回填 +
+                                     资产负债表 / 利润表 / 现金流量表 +
+                                     十大股东 / 十大流通股东（按报表期补新）
 
     说明：
       - 只更新原始数据，**不触发因子重算**；
       - 每步独立 try/except，单步失败仅记录并继续（各表相互独立）；
+      - 业绩预告、分红送股、股票回购、股东增减持的披露节奏与财报不同，
+        修正公告与方案进度推进可能随时出现，故每周固定拉取，
+        不受 include_reports 门控；
+      - 上述四类均按公告日逐日拉取，每周仅回补近 N 天，避免全历史扫描；
+      - 业绩预告 / 分红送股原为逐股全历史模式（每周 1~3 小时），
+        实测仅传 ann_date 可全市场拉取后已改为按公告日模式（约 1 分钟）；
+      - 股东增减持同构按公告日逐日拉取，每周仅回补近
+        HOLDERTRADE_WEEKLY_LOOKBACK_DAYS 天，且延时强制不低于
+        HOLDERTRADE_REQUEST_DELAY（官方限频 100 次/分钟）；
       - include_reports=None 时按当前月份自动判定是否轮询财报类，
         传 True/False 可强制包含/跳过；
       - 结束时打印数据新鲜度体检与分步汇总。
@@ -1685,8 +2878,48 @@ def update_weekly(delay: float = WEEKLY_UPDATE_DELAY,
     _run("compute_stock_weekly_indicators",
          lambda: compute_stock_weekly_indicators(delay=delay, skip_existing=True),
          note="派生指标")
+    # 6) 业绩预告（独立固定步骤，不受 include_reports 门控）
+    # 按公告日逐日拉取，每周仅回补近 N 天
+    forecast_start = (
+        date.today() - timedelta(days=FORECAST_WEEKLY_LOOKBACK_DAYS)
+    ).strftime("%Y%m%d")
+    _run("fetch_stock_forecast",
+         lambda: fetch_stock_forecast(skip_existing=True,
+                                      start_date=forecast_start),
+         note="业绩预告按公告日补新")
+    # 7) 分红送股（独立固定步骤，不受 include_reports 门控）
+    # 按公告日逐日拉取，每周仅回补近 N 天
+    dividend_start = (
+        date.today() - timedelta(days=DIVIDEND_WEEKLY_LOOKBACK_DAYS)
+    ).strftime("%Y%m%d")
+    _run("fetch_stock_dividend",
+         lambda: fetch_stock_dividend(skip_existing=True,
+                                      start_date=dividend_start),
+         note="分红送股按公告日补新")
+    # 8) 股票回购（独立固定步骤，不受 include_reports 门控）
+    # 按公告日逐日拉取，每周只回补近 N 天，避免对 1990 年起全历史逐日扫描
+    repurchase_start = (
+        date.today() - timedelta(days=REPURCHASE_WEEKLY_LOOKBACK_DAYS)
+    ).strftime("%Y%m%d")
+    _run("fetch_stock_repurchase",
+         lambda: fetch_stock_repurchase(
+             delay=delay, skip_existing=True, start_date=repurchase_start),
+         note="股票回购按公告日补新")
 
-    # 6) 财报类（仅披露高峰期轮询）
+    # 9) 股东增减持（独立固定步骤，不受 include_reports 门控）
+    # 按公告日逐日拉取，每周只回补近 N 天，避免从 2012 年起全历史逐日扫描；
+    # 官方限频 100 次/分钟，延时必须不低于 HOLDERTRADE_REQUEST_DELAY，
+    # 避免用周更统一 delay=0.2 覆盖限频保护。
+    holdertrade_start = (
+        date.today() - timedelta(days=HOLDERTRADE_WEEKLY_LOOKBACK_DAYS)
+    ).strftime("%Y%m%d")
+    _run("fetch_stock_holdertrade",
+         lambda: fetch_stock_holdertrade(
+             skip_existing=True, start_date=holdertrade_start,
+             delay=max(delay, HOLDERTRADE_REQUEST_DELAY)),
+         note="股东增减持按公告日补新")
+
+    # 10) 财报类（仅披露高峰期轮询）
     if include_reports is None:
         include_reports = _is_disclosure_peak()
     summary["_reports_included"] = bool(include_reports)
@@ -1702,11 +2935,20 @@ def update_weekly(delay: float = WEEKLY_UPDATE_DELAY,
              lambda: fetch_stock_income(delay=delay, skip_existing=True))
         _run("fetch_stock_cashflow",
              lambda: fetch_stock_cashflow(delay=delay, skip_existing=True))
+        # 10b) 十大股东 / 十大流通股东：仅补抓当前披露高峰月对应的最新
+        #     报告期。历史全量需显式调用 fetch_stock_top10_holder()
+        #     （start_period=REPORT_START_DATE），不在每周更新中自动重跑，
+        #     避免长耗时任务与 2000 积分账户的频次浪费。
+        _run("fetch_stock_top10_holder",
+             lambda: fetch_stock_top10_holder(
+                 peak_periods_only=True, skip_existing=True,
+                 delay=max(delay, TOP10_REQUEST_DELAY)),
+             note="十大股东按报表期补新")
     else:
         print("\n[update_weekly] 当前非财报披露高峰期，跳过财报类数据轮询"
               "（如需强制，请传 include_reports=True）。")
 
-    # 7) 新鲜度体检 + 分步汇总
+    # 11) 新鲜度体检 + 分步汇总
     report_data_freshness()
     _print_update_summary(summary)
 
@@ -1724,9 +2966,17 @@ if __name__ == "__main__":
     print("数据库初始化完成\n")
 
     # ========== 每周动态更新（增量补齐因子计算所必需的原始数据）==========
-    update_weekly()
+    #update_weekly()
 
-    # ========== 历史参考：旧测试块（保留备查，不再执行）==========
+    # ========== 测试：基于 stock_list 重算行业清单并落库 ==========
+    ind_df = sync_ind_list()
+    if not ind_df.empty:
+        print(f"行业清单重算完成，共 {len(ind_df)} 个行业")
+        print(ind_df.head())
+    else:
+        print("行业清单重算失败：stock_list 无有效行业数据")
+
+    # ========== 历史参考：旧测试块（保留n备查，不再执行）==========
     '''
     # ---- 测试1: Tushare 获取股票清单 ----
     df = fetch_stock_list()
@@ -1788,6 +3038,7 @@ if __name__ == "__main__":
         print(f"前5条记录预览:\n{df_fina.head()}")
     else:
         print("获取财务指标失败（可能频率超限，1小时后重试）")
+    
     # ---- 测试8: 补充计算并回填 StockFinaIndicator 第三类字段 ----
     df_fina_backfill = fetch_stock_fina_indicator_backfill(batch_size=100)
     if not df_fina_backfill.empty:
@@ -1796,6 +3047,7 @@ if __name__ == "__main__":
         print(f"前5条记录预览:\n{df_fina_backfill.head()}")
     else:
         print("没有需要回填的第三类字段数据")
+    
     # ---- 测试9: 批量获取周K线（后复权 hfq）----
     df_weekly = fetch_stock_weekly(delay=0.3)
     if not df_weekly.empty:
@@ -1829,4 +3081,59 @@ if __name__ == "__main__":
         print(f"测试12，获取交易日历成功")
     except Exception as e:
         print(f"测试12，获取交易日历失败: {e}")
+
+    # ---- 测试13: 逐支获取业绩预告（forecast）并入库 ----
+    # 需 2000 积分且本地代理可用；约 5000 次调用 × 0.2s ≈ 17 分钟/轮。
+    # 三键主键保留首次预告与历次修正公告，skip_existing 按三键差集补新。
+    df_forecast = fetch_stock_forecast(delay=0.2, skip_existing=True)
+    if not df_forecast.empty:
+        print(f"\n成功获取并写入 {len(df_forecast)} 条业绩预告记录")
+        print(f"数据列: {list(df_forecast.columns)}")
+        print(f"前5条记录预览:\n{df_forecast.head()}")
+    else:
+        print("获取业绩预告失败或无新增公告（可能频率超限/积分不足/代理不通，或已是最新）")
+    
+    # ---- 测试14: 逐支获取分红送股（dividend）并入库 ----
+    # 需 2000 积分且本地代理可用；约 5000 次调用 × 0.2s ≈ 17 分钟/轮。
+    # 四键主键保留预案到实施的全部进度，skip_existing 按四键差集补新。
+    df_dividend = fetch_stock_dividend(delay=0.2, skip_existing=True)
+    if not df_dividend.empty:
+        print(f"\n成功获取并写入 {len(df_dividend)} 条分红送股记录")
+        print(f"数据列: {list(df_dividend.columns)}")
+        print(f"前5条记录预览:\n{df_dividend.head()}")
+    else:
+        print("获取分红送股失败或无新增方案（可能频率超限/积分不足/代理不通，或已是最新）")
+    
+    # ---- 测试15: 按公告日逐日获取股票回购（repurchase）并入库 ----
+    df_repurchase = fetch_stock_repurchase(delay=0.2, skip_existing=True)
+    if not df_repurchase.empty:
+        print(f"\n成功获取并写入 {len(df_repurchase)} 条股票回购记录")
+        print(f"数据列: {list(df_repurchase.columns)}")
+        print(f"前5条记录预览:\n{df_repurchase.head()}")
+    else:
+        print("获取股票回购失败或无新增记录（可能频率超限/积分不足/代理不通，或已是最新）")
+    
+    # ---- 测试16: 按公告日逐日获取股东增减持（stk_holdertrade）并入库 ----
+    # 默认延时已按官方 100 次/分钟限速设为 HOLDERTRADE_REQUEST_DELAY=0.7s，
+    # 请勿再显式传 delay=0.2，否则会重新触发频率超限。
+    df_holdertrade = fetch_stock_holdertrade(skip_existing=True)
+    if not df_holdertrade.empty:
+        print(f"\n成功获取并写入 {len(df_holdertrade)} 条股东增减持记录")
+        print(f"数据列: {list(df_holdertrade.columns)}")
+        print(f"前5条记录预览:\n{df_holdertrade.head()}")
+    else:
+        print("获取股东增减持失败或无新增记录（可能频率超限/积分不足/代理不通，或已是最新）")
+    
+    # ---- 测试17: 按报告期分页获取十大股东 / 十大流通股东（手动启用）----
+    # 默认注释，避免 python src/data_fetch.py 意外触发长耗时全量抓取。
+    # 单期试拉：df_top10 = fetch_stock_top10_holder(periods=["20241231"])
+    # 高峰月补新：df_top10 = fetch_stock_top10_holder(peak_periods_only=True)
+    # 历史全量：
+    df_top10 = fetch_stock_top10_holder(start_period=REPORT_START_DATE)
+    if not df_top10.empty:
+        print(f"\n十大股东抓取汇总:\n{df_top10}")
+
     '''
+    
+    
+    

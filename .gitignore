@@ -20,10 +20,11 @@ output/
 *.sqlite
 *.sqlite3
 
-# ===== 本地密钥（当前未使用，为下一步 Token 外置预留）=====
+# ===== 本地密钥与含凭证的配置（不入库；仓库内提供 config.example.py 模板）=====
 /.env
 *.env
 !.env.example
+/config.py
 
 # ===== 编辑器 / AI 助手本地元数据 =====
 .codebuddy/

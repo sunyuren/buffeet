@@ -1,10 +1,11 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-因子有效性分析：规模(size) / 估值(valuation) / 波动(volility) / 反转(reverse) / 盈利(profit) / 成长(growth) / 现金(cash)
+因子有效性分析（中期测试）：规模(size) / 股息率(val_dv) / 估值EBS(val_ebs) / 波动(vol) /
+反转(rvs) / 盈利ROE(pft_roe) / 盈利毛利率(pft_margin)
 - 数据分布：覆盖度、min/max/mean/median/std、分桶直方图
 - 有效性：Rank IC / ICIR / 正率 / t 值（分日期截面 Spearman 相关）
-    * 六因子统一：基于 stock_weekly 的前向两档窗口收益（12周≈3个月、60周≈约1年）分别分析
+    * 各因子统一：基于 stock_weekly 的前向两档窗口收益（12周≈3个月、60周≈约1年）分别分析
 - 分行业 IC：在每个行业内做截面 Rank IC，再按行业汇总均值/ICIR/正率（仅展示与汇总，
   不再输出每因子单独的 ic_industry_{label}.csv）
 - 因子 IR 汇总：IR = IC 均值 / IC 标准差（即 ICIR），横向比较各因子有效性
@@ -65,8 +66,8 @@ _setup_cjk_font()
 
 # ----------------------------- CONFIG -----------------------------
 DB_PATH  = r"data/raw/stock.db"   # 相对项目根；如不符请改绝对路径
-START    = "20180101"             # 分析起始日 YYYYMMDD
-END      = "20251231"             # 分析结束日
+START    = "20150101"             # 分析起始日 YYYYMMDD
+END      = "20260631"             # 分析结束日
 H_WEEKLY_LIST = [12, 60]          # 前向持有周数：12周(约3个月) 与 60周(约1年) 两档
 MIN_CS   = 30                     # 全市场单截面最少股票数（低于则跳过该日）
 MIN_CS_I = 10                     # 行业内单截面最少股票数（分行业 IC 用）
@@ -75,14 +76,13 @@ OUT_DIR  = "output"               # 图片输出目录
 
 # 因子列表：(数据库列名, 展示名)；新增/调整因子只需在此追加一行
 FACTORS = [
-    ("size",      "规模"),
-    ("valuation", "估值"),
-    ("volility",  "波动"),
-    ("reverse",   "反转"),
-    ("profit",    "盈利"),
-    ("growth",    "成长"),
-    ("cash",      "现金"),
-
+    ("size",       "规模"),
+    ("val_dv",     "股息率"),
+    ("val_ebs",    "估值-EBS"),
+    ("vol",        "波动"),
+    ("rvs",        "反转"),
+    ("pft_roe",    "盈利-ROE"),
+    ("pft_margin", "盈利-毛利率"),
 ]
 
 
@@ -212,7 +212,8 @@ def main():
 
     # 1) 因子表（仅取分析区间内，含前向收益所需的截面）
     factor = pd.read_sql(
-        f"SELECT ts_code, trade_date, size, valuation, volility, reverse, profit, growth, cash, industry "
+        f"SELECT ts_code, trade_date, size, val_dv, val_ebs, vol, rvs, "
+        f"pft_roe, pft_margin, industry "
         f"FROM stock_factor WHERE trade_date BETWEEN '{START}' AND '{END}'", con)
     factor["industry"] = factor["industry"].fillna("未知")
 
